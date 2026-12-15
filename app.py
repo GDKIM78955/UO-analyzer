@@ -20,7 +20,7 @@ now_kst = datetime.now(KST)
 today = now_kst.date()
 
 # ==========================================
-# 1. 핵심 데이터베이스 (시즌 기념일 / 지재권 금지어 / 블로그 금칙어 / KC인증 / 도서산간 / 클레임방어 / 상품정보제공고시)
+# 1. 핵심 데이터베이스 (시즌 기념일 / 지재권 금지어 / 블로그 금칙어 / KC인증 / 도서산간 / 클레임방어)
 # ==========================================
 SEASONAL_EVENTS = [
     {"month": 1, "day": 1, "name": "신정 / 새해 다짐 시즌", "items": "다이어리, 플래너, 홈트레이닝 용품, 독서대, 영양제 케이스", "keywords": "새해선물, 갓생템, 다이어리꾸미기, 홈트기구"},
@@ -492,7 +492,7 @@ try:
 
     with st.sidebar:
         st.markdown("## 🛒 위탁판매 컨트롤 타워")
-        st.caption(f"📅 오늘: {today.strftime('%Y-%m-%d')} (총 55대 기능 최종완성판)")
+        st.caption(f"📅 오늘: {today.strftime('%Y-%m-%d')} (총 56대 기능 최종완결판)")
         st.markdown("---")
 
         main_menu = st.radio(
@@ -502,7 +502,7 @@ try:
                 "🚨 2. 품절·특가찬스·성적표·좀비진단",
                 "📦 3. 발주·대체발송·반품·리뷰카드",
                 "🎨 4. 마케팅·사진세탁·발행스케줄러",
-                "💰 5. 장부·개별배송함정·세무체크",
+                "💰 5. 장부·묶음세트스튜디오·세무체크",
             ],
         )
 
@@ -518,7 +518,7 @@ try:
             st.cache_data.clear()
             st.rerun()
 
-    st.title("🛒 스마트스토어 위탁판매 & 블로그 올인원 ERP (55대 기능 마스터 완결판)")
+    st.title("🛒 스마트스토어 위탁판매 & 블로그 올인원 ERP (56대 기능 마스터 완결판)")
     golden_events = [e for e in upcoming_list if e["d_day"] <= 38]
     if golden_events:
         ge = golden_events[0]
@@ -526,9 +526,8 @@ try:
             f"🔔 **[자동 소싱 레이더] D-{ge['d_day']} {ge['name']} ({ge['event_date'].strftime('%m월 %d일')})** — "
             f"{ge['action_status']} | **추천 품목:** {ge['items']}"
         )
-
-    # ==================================================================================
-    # MENU 1: 📅 가이드북·루틴·소싱·고시치트시트 (+[신규] 왕초보 실전 가이드북 & 리셋 매뉴얼 + 로드맵 트래커 + 상품정보제공고시 15대 품목)
+        # ==================================================================================
+    # MENU 1: 📅 가이드북·루틴·소싱·고시치트시트
     # ==================================================================================
     if main_menu == "📅 1. 가이드북·루틴·소싱·고시치트시트":
         sub_guide, sub_s0, sub_s1, sub_s2, sub_s3, sub_s4, sub_s5, sub_s6 = st.tabs([
@@ -542,9 +541,6 @@ try:
             "📋 8. 원산지 & 상품정보제공고시 치트시트",
         ])
 
-        # ------------------------------------------
-        # [신규 핵심 기능] 왕초보 실전 가이드북 (예시 리셋법 + 외부 사이트 연결법 + 상품 등록 A to Z 순서)
-        # ------------------------------------------
         with sub_guide:
             st.subheader("📖 스마트스토어 위탁판매 & 앱 200% 활용 마스터 가이드북")
             st.write("처음 시작하실 때 헷갈리지 않도록 **① 예시 상품 리셋 방법**, **② 필수 연결 사이트 6곳 사용법**, **③ 물건 하나를 소싱해 올리는 A to Z 정석 순서**를 정리했습니다.")
@@ -579,9 +575,9 @@ try:
                     st.markdown(
                         "**1단계 [아이템 발굴]:** 본 메뉴 **[3. 연간 시즌 소싱 달력]**에서 현재 `D-25 ~ D-35(3~4주 전 황금 타이밍)`인 시즌 품목을 확인하고 도매매/오너클랜에서 상품을 찾습니다.\n\n"
                         "**2단계 [안전·마진 판독]:** **[4. 소싱 GO/STOP 판독기]**와 **[5. KC인증 판독기]**에 상품명을 넣어 팔아도 안전한지, 마진이 남는지 5초 만에 검사합니다.\n\n"
-                        "**3단계 [판매가 결정]:** **[💰 5번 메뉴 ➔ 4·5번 탭]**에서 도매원가와 배송비 부과 방식(개별배송 함정 유무)을 넣고 `19,800원` 같은 **심리적 단수 판매가**를 결정합니다.\n\n"
+                        "**3단계 [묶음세트 & 판매가 설계]:** **[💰 5번 메뉴 ➔ 4번 탭(묶음세트 기획 스튜디오)]**에서 본품+사은품 세트 구성과 `19,800원` 같은 **심리적 단수 판매가**를 결정합니다.\n\n"
                         "**4단계 [사진 세탁 & 썸네일 제작]:** 도매처 대표 사진을 다운받아 **[🎨 4번 메뉴 ➔ 4번 탭]**에서 **EXIF 세탁 & 1000x1000 배지 합성 썸네일(PNG)**로 저장합니다.\n\n"
-                        "**5단계 [상세페이지 조립]:** **[🎨 4번 메뉴 ➔ 3·5번 탭]**에서 **'3초 후킹 브릿지 이미지'**와 **'배송/클레임 방어 필독 배너'**를 다운받아 스마트스토어 상세페이지 맨 위/아래에 넣습니다.\n\n"
+                        "**5단계 [상세페이지 조립]:** **[🎨 4번 메뉴 ➔ 3·5번 탭]**에서 **'3초 후킹 브릿지 이미지'**와 **'배송/클레임 방어 필독 배너'**, 그리고 **'묶음세트 비교표 PNG'**를 다운받아 상세페이지에 넣습니다.\n\n"
                         "**6단계 [상품명·태그·고시 입력]:** **[🎨 4번 메뉴 ➔ 6번 탭]**에서 **SEO 황금 상품명**과 **검색태그 10개**를 복사해 넣고, 본 메뉴 **[8. 상품정보제공고시 치트시트]**를 보고 10초 만에 상품 등록을 완료합니다!\n\n"
                         "**7단계 [구글 시트 기록]:** 등록 완료된 내 스마트스토어 링크와 도매처 링크를 **구글 시트 2행**에 한 줄 적어 넣습니다.\n\n"
                         "**8단계 [블로그·카페 홍보 폭발]:** **[🎨 4번 메뉴 ➔ 1·6·7번 탭]**에서 **UTM 추적 링크**가 심어진 **인포그래픽 카드 + 매거진 목차 + 저품질 통과 원고**를 복사해 골든타임 시간대에 블로그와 카페에 업로드합니다!"
@@ -608,13 +604,12 @@ try:
             if done_cnt == 6:
                 st.success("🎉 오늘 해야 할 핵심 운영·마케팅 루틴을 100% 완료하셨습니다!")
 
-            # [신규 기능] 첫 마수걸이 주문 ~ 파워 등급까지 단계별 실전 로드맵 트래커
             st.markdown("---")
             st.markdown("#### 🗺️ [신규 오픈 ➔ 파워 등급] 내 스토어 성장 마일스톤 로드맵")
             st.caption("현재 어디까지 달성하셨는지 체크해 보세요! 한 단계씩 클리어할 때마다 매출의 자릿수가 바뀝니다.")
             m_step1 = st.checkbox("🌱 [Stage 1. 기반 세팅] 구글 시트 예시 데이터 리셋 & 내 실제 위탁 상품 5종 등록 완료", value=False)
             m_step2 = st.checkbox("📝 [Stage 2. 첫 유입 & 마수걸이] 블로그·카페에 인포그래픽 홍보글 10개 발행 & 감격의 '첫 주문' 발주 성공!", value=False)
-            m_step3 = st.checkbox("🌿 [Stage 3. 새싹 등급 & 객단가 상승] 주력 상품 30종 돌파 + 1+1 세트/추가상품 세팅으로 월 순수익 30만 원 달성", value=False)
+            m_step3 = st.checkbox("🌿 [Stage 3. 새싹 등급 & 객단가 상승] 주력 상품 30종 돌파 + 묶음세트/추가상품 세팅으로 월 순수익 30만 원 달성", value=False)
             m_step4 = st.checkbox("⚡ [Stage 4. 파워 등급 & 사입 전환] 월 100건 판매 돌파 + 베스트셀러 1종 '소량 사입' 전환으로 월 순수익 150만 원+ 달성", value=False)
 
             stage_cnt = sum([m_step1, m_step2, m_step3, m_step4])
@@ -879,9 +874,6 @@ try:
 
             st.dataframe(pd.DataFrame(bundle_match_rows), use_container_width=True, hide_index=True)
 
-        # ------------------------------------------
-        # 업그레이드: 원산지·제조사 표기 + [신규] 스마트스토어 법정 필수 '상품정보제공고시(15대 품목)' 원클릭 자동완성기
-        # ------------------------------------------
         with sub_s6:
             st.subheader("📋 원산지·제조사 표기 & 법정 필수 '상품정보제공고시' 10초 완성 치트시트")
             ch_c1, ch_c2 = st.columns([1.0, 1.3], gap="large")
@@ -1128,7 +1120,7 @@ try:
                     rx = "1) 기존 상품 삭제 후 '신상품 버프'를 받기 위해 사진 세탁 + 썸네일 배지 합성 + 새 상품명으로 재등록 권장"
                 elif unit_m < 3000:
                     z_status = "🟡 박리다매형 (객단가 상승 필요)"
-                    rx = "1) 5번 메뉴의 '1+1 세트 & 추가상품 업셀링 설계기'를 활용해 객단가 2배 인상 권장"
+                    rx = "1) 5번 메뉴의 '묶음세트 스튜디오'를 활용해 본품+사은품 풀패키지로 객단가 2배 인상 권장"
                 else:
                     z_status = "🟢 건강 효자 상품 (유지·확장)"
                     rx = "1) 품절 방어 최우선! 2) 1번 메뉴의 '소량 사입 전환 판독기'로 사입 전환 시 추가 수익 확인 권장"
@@ -1138,8 +1130,7 @@ try:
                     "개당 순마진": f"{unit_m:,}원", "누적 순수익": f"{net_p:,}원", "맞춤 리뉴얼 처방전 (Action Plan)": rx,
                 })
             st.dataframe(pd.DataFrame(zombie_rows), use_container_width=True, hide_index=True)
-
-    # ==================================================================================
+            # ==================================================================================
     # MENU 3: 📦 발주·대체발송·반품·리뷰카드
     # ==================================================================================
     elif main_menu == "📦 3. 발주·대체발송·반품·리뷰카드":
@@ -1513,8 +1504,9 @@ try:
             render_copy_box("📝 1. [블로그 댓글/비밀댓글용] 친절한 이웃톤 구매좌표 + 쿠폰 혜택 안내", dm_blog_reply, "dm1", "#03c75a", 190)
             render_copy_box("💌 2. [네이버 카페 쪽지/대댓글용] 카페 강퇴/스팸 방지용 정중한 안내 쪽지", dm_cafe_note, "dm2", "#2563eb", 190)
             render_copy_box("👀 3. [카페 공개 댓글용] 다른 회원들의 호기심까지 자극하는 '쪽지 발송 완료' 공개 답글", dm_public_nudge, "dm3", "#6d28d9", 150)
-            # ==================================================================================
-    # MENU 4: 🎨 마케팅·사진세탁·발행스케줄러 (+[신규] 블로그 타겟별 골든타임 발행 스케줄러)
+
+    # ==================================================================================
+    # MENU 4: 🎨 마케팅·사진세탁·발행스케줄러
     # ==================================================================================
     elif main_menu == "🎨 4. 마케팅·사진세탁·발행스케줄러":
         sub_mk1, sub_mk_top3, sub_mk_hook, sub_mk2, sub_mk3, sub_mk4, sub_mk5 = st.tabs([
@@ -2381,7 +2373,6 @@ try:
                 render_copy_box("🎯 생성된 스마트스토어 유입 추적 전용 URL", tracked_url, "utm_box", "#6d28d9", 180)
                 st.info("💡 위 추적 URL을 복사해 [인포그래픽 제작] 탭의 구매 링크 칸에 넣으면 어떤 블로그 글에서 결제가 일어났는지 스마트스토어 통계에 기록됩니다!")
 
-            # [신규 기능] 블로그 포스팅 요일·시간대별 골든타임 발행 스케줄러
             st.markdown("---")
             st.markdown("#### ⏰ [구매 전환율 2배 상승] 상품 타겟별 블로그·카페 골든타임 예약 발행 스케줄러")
             st.caption("같은 홍보글이라도 내 상품을 살 고객들이 스마트폰을 보는 시간에 맞춰 예약 발행해야 초기 클릭률과 결제가 폭발합니다.")
@@ -2410,18 +2401,18 @@ try:
                 },
             ])
             st.dataframe(golden_schedule_df, use_container_width=True, hide_index=True)
-
+            # ==================================================================================
+    # MENU 5: 💰 장부·묶음세트스튜디오·세무체크 (+[신규] 나만의 묶음세트 기획 & 자동 생성 스튜디오)
     # ==================================================================================
-    # MENU 5: 💰 장부·개별배송함정·세무체크 (+[신규] 도매처 묶음배송 불가/개별배송 함정 경보기 + [신규] 세무 증빙 누락 방지 체크리스트)
-    # ==================================================================================
-    elif main_menu == "💰 5. 장부·개별배송함정·세무체크":
-        sub_f1, sub_f2, sub_f_tier, sub_f3, sub_f4, sub_f5 = st.tabs([
+    elif main_menu == "💰 5. 장부·묶음세트스튜디오·세무체크":
+        sub_f1, sub_f2, sub_f_tier, sub_f_bundle, sub_f3, sub_f4, sub_f5 = st.tabs([
             "💎 1. 실시간 수익장부 & 랭킹",
-            "🗓️ 2. 월별 정산 마감 & 세무 체크리스트",
+            "🗓️ 2. 월별 정산 마감 & 세무 체크",
             "👑 3. 스토어 등급 상승 진단기",
-            "🎁 4. 1+1 세트 · 개별배송 함정 경보기 · 추가상품",
-            "🏷️ 5. 심리적 단수가격 · 수수료절감 · 자금 · 세금",
-            "📊 6. 구글 시트 원본 보기",
+            "🎁 4. 나만의 묶음세트 기획 스튜디오",
+            "🚨 5. 개별배송 함정 · 추가상품",
+            "🏷️ 6. 심리가격 · 수수료 · 자금 · 세금",
+            "📊 7. 구글 시트 원본 보기",
         ])
 
         col_ym, col_fee_opt, col_extra_exp = st.columns(3)
@@ -2584,7 +2575,6 @@ try:
                         """
                     components.html(f"<!DOCTYPE html><html><body style='margin:0;font-family:Malgun Gothic,sans-serif;'><div style='background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;'><div style='font-size:12px;color:#94a3b8;margin-bottom:10px;'>🟦 파란 바: 월 총매출액 | 🟩 초록 바: 월 최종 순수익</div>{m_bars_html}</div></body></html>", height=max(180, len(df_m_valid) * 62 + 50), scrolling=True)
 
-            # [신규 기능] 5월 종합소득세 & 부가세 신고 대비 '도매처 예치금·지출증빙(세금계산서)' 누락 체크리스트
             st.markdown("---")
             st.markdown("#### 🧾 [매월 초 10일 전 필수!] 세금 폭탄 막는 도매처 매입 세금계산서 & 지출증빙 체크리스트")
             st.caption("도매처 예치금(이머니)으로 발주한 내역은 **익월 10일 전까지 전자세금계산서(또는 지출증빙 현금영수증)**가 정상 발행되었는지 확인해야 부가세와 종합소득세에서 100% 비용 공제를 받습니다!")
@@ -2634,10 +2624,153 @@ try:
                         st.info(f"🎯 **남은 목표:** 건수 **{need_cnt:,}건** / 매출 **{need_rev:,}원** 추가 필요 👉 앞으로 {remain_days}일간 **하루 평균 {daily_need_cnt:.1f}건 ({daily_need_rev:,}원/일)** 판매하면 달성!")
 
         # ------------------------------------------
-        # 업그레이드: 1+1 세트 마진 + [신규] 도매처 '묶음배송 불가 / 개별배송(수량별 배송비 반복 부과)' 함정 경보기
+        # [56번 신규 핵심 기능] 나만의 묶음세트 기획 & 자동 생성 스튜디오
         # ------------------------------------------
+        with sub_f_bundle:
+            st.subheader("🎁 나만의 묶음세트 기획 & 자동 생성 스튜디오 (최저가 비교 탈출용)")
+            st.write(
+                "도매처 단품 그대로 올리면 최저가 경쟁에 밀립니다. **같은 도매처의 1~2천 원대 소모품·전용 파우치를 합배송으로 묶어 "
+                "'풀패키지'로 구성**하면 가격 비교에서 완전히 벗어나 마진을 2배 가까이 키울 수 있습니다!"
+            )
+
+            bs_sel = st.selectbox("1️⃣ 묶음세트로 기획할 본품 선택 (시트 연동 또는 직접 입력)", product_list, key="bs_prod_sel")
+            if bs_sel != "➕ [직접 수동 입력 / 신규 상품 작성]":
+                bs_idx = int(bs_sel.split(" | ")[0])
+                bs_row = df.iloc[bs_idx]
+                def_bs_name = str(bs_row.get("상품명", "캠핑용 초경량 감성 우드 롤테이블"))
+                def_bs_w = int(bs_row.get("도매원가_num", 16500))
+                def_bs_s = int(bs_row.get("판매가_num", 28900))
+                def_bs_ship = int(bs_row.get("배송비_num", 3000))
+            else:
+                def_bs_name = "캠핑용 초경량 감성 우드 롤테이블"
+                def_bs_w = 16500
+                def_bs_s = 28900
+                def_bs_ship = 3000
+
+            bs_c1, bs_c2, bs_c3 = st.columns(3)
+            with bs_c1:
+                bs_main_name = st.text_input("본품 상품명", value=def_bs_name, key="bs_m_name")
+                bs_main_w = st.number_input("본품 도매원가 (원)", value=def_bs_w, step=500, key="bs_m_w")
+                bs_main_s = st.number_input("옵션① 실속 단품 판매가 (원)", value=def_bs_s, step=500, key="bs_m_s")
+            with bs_c2:
+                bs_gift_name = st.text_input("함께 묶을 사은품/소모품명", value="전용 방수 파우치 + S자 고리 4개", key="bs_g_name")
+                bs_gift_w = st.number_input("사은품 도매원가 (원, 동일 도매처 합배송)", value=1800, step=200, key="bs_g_w")
+                bs_pkg_add = st.number_input("옵션② 풀패키지 추가금 (원)", value=4900, step=100, key="bs_pkg_add")
+            with bs_c3:
+                bs_ship = st.number_input("도매처 1회 출고 택배비 (원)", value=def_bs_ship, step=500, key="bs_ship")
+                bs_double_disc = st.number_input("옵션③ 1+1 더블 풀세트 할인액 (원)", value=3000, step=500, key="bs_d_disc")
+                bs_free_ship = st.checkbox("옵션②·③ 무료배송 혜택 적용", value=True, key="bs_free_ship")
+
+            fee_r_bs = ledger_fee_rate / 100.0
+            opt1_price = bs_main_s
+            opt1_fee = int(round((opt1_price + bs_ship) * fee_r_bs))
+            opt1_net = opt1_price - bs_main_w - opt1_fee
+
+            opt2_price = bs_main_s + bs_pkg_add
+            opt2_ship_burden = bs_ship if bs_free_ship else 0
+            opt2_fee = int(round(opt2_price * fee_r_bs))
+            opt2_net = opt2_price - (bs_main_w + bs_gift_w) - opt2_ship_burden - opt2_fee
+
+            opt3_price = (opt2_price * 2) - bs_double_disc
+            opt3_ship_burden = bs_ship if bs_free_ship else 0
+            opt3_fee = int(round(opt3_price * fee_r_bs))
+            opt3_net = opt3_price - ((bs_main_w + bs_gift_w) * 2) - opt3_ship_burden - opt3_fee
+
+            bm1, bm2, bm3 = st.columns(3)
+            bm1.info(
+                f"📦 **옵션① 실속 단품**\n\n"
+                f"- 판매가: **{opt1_price:,}원** (+배송비 {bs_ship:,}원)\n"
+                f"- 구성: 본품 1개\n"
+                f"- **개당 순수익: `{opt1_net:,}원`**"
+            )
+            bm2.success(
+                f"🔥 **옵션② [MD추천] 풀패키지**\n\n"
+                f"- 판매가: **{opt2_price:,}원** ({'무료배송' if bs_free_ship else '유료배송'})\n"
+                f"- 구성: 본품 1 + {bs_gift_name}\n"
+                f"- **건당 순수익: `{opt2_net:,}원`** (단품 대비 **{opt2_net - opt1_net:+,}원**)"
+            )
+            bm3.warning(
+                f"👑 **옵션③ 1+1 더블 풀세트**\n\n"
+                f"- 판매가: **{opt3_price:,}원** ({'무료배송' if bs_free_ship else '유료배송'})\n"
+                f"- 구성: 본품 2 + {bs_gift_name} 2세트\n"
+                f"- **건당 순수익: `{opt3_net:,}원`** (단품 대비 **{opt3_net - opt1_net:+,}원**)"
+            )
+
+            # 스마트스토어 +50% 옵션가 규정 자동 체크
+            max_legal_add = int(opt1_price * 0.5) if opt1_price >= 10000 else opt1_price
+            opt3_add_amt = opt3_price - opt1_price
+            if opt3_add_amt > max_legal_add:
+                st.error(
+                    f"🚨 **[네이버 옵션가 +50% 한도 초과 감지!]** 대표가({opt1_price:,}원) 기준 최대 허용 옵션 추가금은 `+{max_legal_add:,}원`입니다.\n"
+                    f"- 옵션③ 추가금(`+{opt3_add_amt:,}원`)이 한도를 넘으므로, **① '옵션② 풀패키지({opt2_price:,}원)'를 대표 판매가로 설정**하거나 "
+                    f"**② 1+1 더블 세트는 별도 상품(또는 추가상품)으로 등록**하시면 페널티 없이 합법 등록됩니다!"
+                )
+            else:
+                st.success(f"🛡️ **[네이버 옵션 추가금 규정 통과!]** 모든 옵션 추가금이 합법 한도(`+{max_legal_add:,}원`) 이내로 안전하게 등록 가능합니다.")
+
+            bs_left, bs_right = st.columns([1.0, 1.25], gap="large")
+            with bs_left:
+                option_copy_text = (
+                    f"[스마트스토어 옵션 입력 복사용 세트]\n"
+                    f"• 옵션명: 구성 선택\n"
+                    f"1) 01. 실속 단품 ({bs_main_name}) | 추가금: 0원 | 판매가: {opt1_price:,}원\n"
+                    f"2) 02. [BEST] 풀패키지 ({bs_main_name} + {bs_gift_name}) | 추가금: +{bs_pkg_add:,}원 | 판매가: {opt2_price:,}원\n"
+                    f"3) 03. [초특가] 1+1 더블 풀세트 (본품2 + {bs_gift_name} 2세트) | 추가금: +{opt3_add_amt:,}원 | 판매가: {opt3_price:,}원\n\n"
+                    f"[추천 묶음 상품명]\n"
+                    f"{bs_main_name} + {bs_gift_name} 풀세트 구성 패키지"
+                )
+                render_copy_box("📋 스마트스토어 옵션 입력값 & 묶음 상품명 1초 복사", option_copy_text, "bs_opt_copy", "#1e3a8a", 270)
+
+            with bs_right:
+                ship_txt_badge = "무료배송" if bs_free_ship else "유료배송"
+                bs_card_html = f"""
+                <!DOCTYPE html><html><head><meta charset="utf-8">
+                <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+                </head><body style="margin:0;font-family:'Malgun Gothic',sans-serif;">
+                    <button onclick="dlBundleCard()" style="width:100%;background:#111827;color:#fff;border:none;padding:14px;border-radius:8px;font-size:15px;font-weight:900;cursor:pointer;margin-bottom:10px;">
+                        📸 상세페이지 삽입용 '묶음세트 구성 한눈에 보기(PNG)' 다운로드
+                    </button>
+                    <div id="bundleCardBox" style="background:#ffffff;border:3px solid #1e293b;border-radius:14px;overflow:hidden;max-width:650px;margin:0 auto;">
+                        <div style="background:#1e293b;color:#ffffff;padding:16px 20px;text-align:center;">
+                            <div style="font-size:12px;color:#facc15;font-weight:900;letter-spacing:1px;">PACKAGE COMPARISON GUIDE</div>
+                            <div style="font-size:20px;font-weight:900;margin-top:4px;">🎁 [{bs_main_name}] 나에게 딱 맞는 구성 고르기</div>
+                        </div>
+                        <div style="padding:18px;background:#f8fafc;">
+                            <table width="100%" style="border-collapse:collapse;text-align:center;font-size:13px;background:#ffffff;">
+                                <tr bgcolor="#334155" style="color:#ffffff;font-weight:900;">
+                                    <td style="padding:10px;border:1px solid #cbd5e1;width:30%;">옵션① 실속 단품</td>
+                                    <td style="padding:10px;border:1px solid #cbd5e1;width:36%;background:#03c75a;">🔥 옵션② BEST 풀패키지</td>
+                                    <td style="padding:10px;border:1px solid #cbd5e1;width:34%;background:#e11d48;">👑 옵션③ 1+1 더블세트</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;color:#334155;">본품 1개 단독 구성</td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#ecfdf5;font-weight:900;color:#065f46;">본품 1개 +<br>{bs_gift_name}</td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-weight:900;color:#9f1239;">본품 2개 +<br>{bs_gift_name} 2세트</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;font-size:16px;font-weight:900;color:#111;">{opt1_price:,}원<div style="font-size:11px;color:#64748b;font-weight:normal;">배송비 별도</div></td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#ecfdf5;font-size:18px;font-weight:900;color:#03c75a;">{opt2_price:,}원<div style="font-size:11px;color:#065f46;">🚚 {ship_txt_badge}</div></td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-size:18px;font-weight:900;color:#e11d48;">{opt3_price:,}원<div style="font-size:11px;color:#9f1239;">🎉 {bs_double_disc:,}원 즉시할인</div></td>
+                                </tr>
+                            </table>
+                        </div>
+                        <div style="background:#ffffff;padding:10px 16px;text-align:center;font-size:12.5px;font-weight:800;color:#1e3a8a;border-top:1px solid #e2e8f0;">
+                            💡 10명 중 8명이 선택하는 [옵션② 풀패키지]로 사은품까지 한 번에 받아보세요!
+                        </div>
+                    </div>
+                    <script>
+                    function dlBundleCard() {{
+                        html2canvas(document.getElementById('bundleCardBox'), {{ scale:2, backgroundColor:'#ffffff' }}).then(c => {{
+                            const a = document.createElement('a'); a.download='상세페이지_묶음세트_비교표.png'; a.href=c.toDataURL('image/png'); a.click();
+                        }});
+                    }}
+                    </script>
+                </body></html>
+                """
+                components.html(bs_card_html, height=340, scrolling=False)
+
         with sub_f3:
-            st.subheader("🎁 1+1 세트 마진 설계기 · 🚨 도매처 '개별배송(수량별 택배비 반복부과)' 함정 경보기 · 추가상품")
+            st.subheader("🚨 도매처 '개별배송(수량별 택배비 반복부과)' 함정 경보기 · ➕ 추가상품 업셀링 시뮬레이터")
             bd1, bd2, bd3, bd4 = st.columns(4)
             with bd1:
                 b_unit_w = st.number_input("1개당 도매원가 (원)", value=8900, step=500)
@@ -2684,30 +2817,7 @@ try:
             bc3.warning(f"👑 **3개 세트 ({b_bundle_disc*2:,}원 할인 + 무료배송 시)**\n\n- 도매처 지출 택배비: {actual_w_ship_3:,}원\n- **내 통장 순수익: {bundle3_net:,}원** (단품 대비 **{bundle3_net - single_net:+,}원**)")
 
             st.markdown("---")
-            st.markdown("#### 🚨 2. 스마트스토어 '옵션 추가금 한도(최저가 어뷰징 방지)' 규정 계산기")
-            opt_c1, opt_c2 = st.columns([1.0, 1.4])
-            with opt_c1:
-                base_rep_price = st.number_input("스토어 대표 기본 판매가 (할인 적용 후 실판매가, 원)", value=int(b_unit_s), step=500)
-
-            if base_rep_price < 2000:
-                min_opt_diff, max_opt_diff = 0, base_rep_price
-                rule_desc = "대표가 2,000원 미만 구간: 마이너스(-) 옵션 불가, 추가금은 최대 +100%까지만 허용"
-            elif base_rep_price < 10000:
-                min_opt_diff, max_opt_diff = -int(base_rep_price * 0.5), base_rep_price
-                rule_desc = "대표가 2,000원 ~ 10,000원 미만 구간: 옵션가 -50% ~ +100% 이내 허용"
-            else:
-                min_opt_diff, max_opt_diff = -int(base_rep_price * 0.5), int(base_rep_price * 0.5)
-                rule_desc = "대표가 10,000원 이상 구간: 옵션 추가금은 최대 +50%까지만 허용! (초과 시 등록 불가/페널티)"
-
-            with opt_c2:
-                st.warning(
-                    f"📏 **[{base_rep_price:,}원] 상품의 합법 옵션 추가금 허용 범위 ({rule_desc})**\n\n"
-                    f"- **최소 옵션 차감 한도:** `{min_opt_diff:,}원` (옵션 실결제가 최소 **{base_rep_price + min_opt_diff:,}원**)\n"
-                    f"- **최대 옵션 추가금 한도:** **`+{max_opt_diff:,}원`** (옵션 실결제가 최대 **{base_rep_price + max_opt_diff:,}원**까지만 구성 가능!)"
-                )
-
-            st.markdown("---")
-            st.markdown("#### ➕ 3. 스마트스토어 '추가상품(소모품·전용케이스 업셀링)' 조합 마진 시뮬레이터")
+            st.markdown("#### ➕ 2. 스마트스토어 '추가상품(소모품·전용케이스 업셀링)' 조합 마진 시뮬레이터")
             up1, up2, up3, up4 = st.columns(4)
             with up1:
                 addon_w_cost = st.number_input("추가상품 도매원가 (원, 예: 전용파우치/리필)", value=1800, step=200)
