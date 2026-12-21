@@ -348,52 +348,50 @@ def _get_secret(key_name, default=""):
         return default
 
 
+def _parse_major_ver(model_id):
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", model_id.lower())
+    if not m:
+        return 0, 0.0
+    ver = float(m.group(1))
+    return int(ver), ver
+
+
 def _model_sort_key(model_id, prefer_lite=True):
     low = model_id.lower()
+    major, ver = _parse_major_ver(low)
+    is_legacy = 1 if (0 < major < 3) else 0
     is_lite = 0 if "lite" in low else 1
     is_flash = 0 if "flash" in low else 1
     is_preview = 1 if ("preview" in low or "exp" in low or "latest" in low) else 0
-    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
-    ver = float(m_ver.group(1)) if m_ver else 0.0
     if prefer_lite:
-        return (is_lite, is_flash, is_preview, -ver, model_id)
-    return (is_flash, is_preview, -ver, is_lite, model_id)
+        return (is_legacy, is_lite, is_flash, is_preview, -ver, model_id)
+    return (is_legacy, is_flash, is_preview, -ver, is_lite, model_id)
 
 
-def _pick_diverse_models(selected_model, model_list, prefer_lite=True, max_tries=3):
-    pool = sorted(list(dict.fromkeys(model_list)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
-    lite_models = [m for m in pool if "lite" in m.lower()]
-    std_flash = [m for m in pool if "flash" in m.lower() and "lite" not in m.lower()]
-
+def _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=True, max_tries=5):
+    alive = [m for m in model_list if m not in dead_models]
+    pool = sorted(list(dict.fromkeys(alive)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
     ordered = []
 
     def _add(m):
-        if m and m not in ordered:
+        if m and m not in dead_models and m not in ordered:
             ordered.append(m)
 
     if selected_model:
         _add(selected_model)
-    if prefer_lite and lite_models:
-        _add(lite_models[0])
-    elif std_flash:
-        _add(std_flash[0])
 
-    # Lite / 일반 Flash 계열이 둘 다 있으면 번갈아 시도
-    if lite_models:
-        _add(lite_models[0])
-    if std_flash:
-        _add(std_flash[0])
+    # 1순위: 3.x 이상 Lite -> 3.x 이상 일반 Flash (2.x 구세대보다 우선)
+    for m in pool:
+        major, _ = _parse_major_ver(m)
+        if major >= 3 and "lite" in m.lower():
+            _add(m)
 
-    # 같은 세대 동시 혼잡을 피하도록 다른 메이저 세대 모델(예: 2.x vs 3.x) 1개 우선 포함
-    if ordered:
-        m_first = re.search(r"gemini-(\d+)", ordered[0].lower())
-        if m_first:
-            for m in pool:
-                mv = re.search(r"gemini-(\d+)", m.lower())
-                if mv and mv.group(1) != m_first.group(1):
-                    _add(m)
-                    break
+    for m in pool:
+        major, _ = _parse_major_ver(m)
+        if major >= 3 and "flash" in m.lower() and "lite" not in m.lower():
+            _add(m)
 
+    # 2순위: 그 외 살아있는 모델
     for m in pool:
         _add(m)
 
@@ -428,6 +426,36 @@ def fetch_available_gemini_models(api_key, prefer_lite=True):
         return [], f"모델 조회 중 통신 오류: {type(e).__name__}"
 
 
+def ping_gemini_model(api_key, model_id, timeout_sec=12):
+    t0 = time.time()
+    try:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        resp = requests.post(
+            endpoint,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={"contents": [{"parts": [{"text": "OK"}]}]},
+            timeout=(8, int(timeout_sec)),
+        )
+        elapsed = time.time() - t0
+        if resp.status_code == 200:
+            return True, f"정상 응답 ({elapsed:.1f}초)", elapsed, resp.status_code
+        if resp.status_code == 404:
+            return False, "사용 불가(404 · 종료/권한 없음)", elapsed, 404
+        if resp.status_code == 503:
+            return False, "서버 혼잡(503)", elapsed, 503
+        if resp.status_code == 429:
+            return False, "호출 한도 초과(429)", elapsed, 429
+        if resp.status_code in (401, 403):
+            return False, f"키/권한 오류({resp.status_code})", elapsed, resp.status_code
+        return False, f"HTTP {resp.status_code}", elapsed, resp.status_code
+    except requests.exceptions.ReadTimeout:
+        return False, f"시간 초과({timeout_sec}초)", time.time() - t0, 0
+    except requests.exceptions.ConnectTimeout:
+        return False, "연결 시간 초과", time.time() - t0, 0
+    except Exception as e:
+        return False, f"오류({type(e).__name__})", time.time() - t0, 0
+
+
 def _sanitize_memo_for_prompt(memo_str):
     if not memo_str:
         return ""
@@ -441,7 +469,7 @@ def _sanitize_memo_for_prompt(memo_str):
     return s[:400]
 
 
-def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship_cost, legal_risk_dict, read_timeout=60):
+def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship_cost, legal_risk_dict, read_timeout=30):
     facts = _extract_facts(p_name, memo_str, ship_cost)
     safe_memo = _sanitize_memo_for_prompt(memo_str)
     banned_str = ", ".join(legal_risk_dict.keys()) if legal_risk_dict else ""
@@ -473,7 +501,7 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
 1. 정보에 없는 스펙(인증번호, HACCP, 유기농, 등급, 원재료 함량, 정확한 사이즈 등)은 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
 2. 아래 금지어는 어떤 필드에도 쓰지 마라: {banned_str}
 3. 일반식품이라면 효능·건강기능성·질병 예방 표현을 빼고 맛·향·요리 활용·보관 편의·선물 구성 위주로 작성해라.
-4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백한 쇼핑몰 톤으로 모든 문장을 핵심만 간결하게 작성해라.
+4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백한 쇼핑몰 톤으로 모든 문장을 짧게 핵심만 작성해라.
 5. 판매준수가가 있다면 준수가 미만 할인이나 과도한 쿠폰 문구를 쓰지 마라.
 6. ship_info는 반드시 다음 중 하나만 선택해라: {ship_opts_json}
 7. 반드시 아래 키를 모두 가진 순수 JSON 객체 하나만 반환해라 (마크다운 설명 금지):
@@ -542,13 +570,19 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
             except Exception:
                 err_detail = resp.text[:160]
             if resp.status_code == 429:
-                return None, [], "호출 한도(429)에 도달했습니다. 다른 앱과 키 한도를 공유 중일 수 있으니 잠시 후 다시 시도하거나 규칙 기반 초안을 쓰세요."
-            return None, [], f"Gemini API 오류 (HTTP {resp.status_code}): {err_detail}"
+                return None, [], "호출 한도(429) 초과", 429
+            if resp.status_code == 404:
+                return None, [], f"모델 사용 불가(404): {err_detail}", 404
+            if resp.status_code == 503:
+                return None, [], "서버 일시 혼잡(503)", 503
+            if resp.status_code in (401, 403):
+                return None, [], f"API 키/권한 오류(HTTP {resp.status_code}): {err_detail}", resp.status_code
+            return None, [], f"Gemini API 오류 (HTTP {resp.status_code}): {err_detail}", resp.status_code
 
         data = resp.json()
         candidates = data.get("candidates", [])
         if not candidates:
-            return None, [], "AI 응답이 비어 있습니다(안전 필터 차단 등). 규칙 기반 초안을 활용하세요."
+            return None, [], "AI 응답이 비어 있습니다(안전 필터 차단 등).", 0
 
         finish_reason = candidates[0].get("finishReason", "")
         parts = candidates[0].get("content", {}).get("parts", [])
@@ -561,12 +595,12 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
             m_obj = re.search(r"\{[\s\S]*\}", raw_text)
             if not m_obj:
                 if finish_reason == "MAX_TOKENS":
-                    return None, [], "AI 응답이 길이 제한(MAX_TOKENS)으로 중간에 잘렸습니다. Lite 모델이나 다른 모델로 다시 시도하세요."
-                return None, [], "AI가 JSON 형식으로 답하지 못했습니다. 다시 한 번 눌러 주세요."
+                    return None, [], "길이 제한(MAX_TOKENS)으로 응답이 잘렸습니다.", 0
+                return None, [], "JSON 형식 파싱 실패", 0
             parsed = json.loads(m_obj.group(0))
 
         if not isinstance(parsed, dict):
-            return None, [], "AI 응답 구조가 올바르지 않습니다."
+            return None, [], "AI 응답 구조 오류", 0
 
         base = build_rule_draft(p_name, memo_str, s_price, ship_cost)
         text_keys = [
@@ -606,21 +640,22 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
                 if bw in all_joined:
                     flagged.append(f"`{bw}` ({reason} → `{alt}`)")
 
-        return base, flagged, ""
+        return base, flagged, "", 200
     except requests.exceptions.ReadTimeout:
-        return None, [], f"응답 시간 초과 ({int(read_timeout)}초) — 서버가 혼잡하거나 모델 추론이 길어졌습니다."
+        return None, [], f"응답 시간 초과 ({int(read_timeout)}초)", 408
     except requests.exceptions.ConnectTimeout:
-        return None, [], "서버 연결 시간 초과 (10초) — 잠시 후 다시 시도하세요."
+        return None, [], "연결 시간 초과 (10초)", 408
     except requests.exceptions.ConnectionError as e:
-        return None, [], f"네트워크 연결 오류 (ConnectionError): {type(e).__name__}"
+        return None, [], f"네트워크 연결 오류 ({type(e).__name__})", 0
     except Exception as e:
-        return None, [], f"Gemini 호출 오류: {type(e).__name__} ({e})"
+        return None, [], f"호출 오류: {type(e).__name__} ({e})", 0
 
 
 def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_risk_dict):
     drafts = st.session_state.setdefault("mk1_drafts", {})
     vers = st.session_state.setdefault("mk1_vers", {})
     flagged_map = st.session_state.setdefault("mk1_flagged", {})
+    dead_models = st.session_state.setdefault("mk1_dead_models", set())
 
     if prod_sig not in drafts:
         drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost)
@@ -680,53 +715,102 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     )
 
                 prefer_lite = st.checkbox(
-                    "⚡ 빠른 Lite 모델 우선 선택 (시간 초과·503 회피 권장)",
+                    "⚡ 빠른 Lite 모델 우선 선택 (3.x 계열 우선)",
                     value=True,
-                    key="mk1_prefer_lite_v2",
+                    key="mk1_prefer_lite_v3",
                 )
                 read_timeout = st.slider(
                     "⏱️ 모델당 최대 응답 대기시간 (초)",
-                    min_value=30,
+                    min_value=15,
                     max_value=120,
-                    value=60,
+                    value=30,
                     step=5,
-                    key="mk1_read_timeout_v2",
+                    key="mk1_read_timeout_v3",
                 )
 
                 model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
-                cached_models = st.session_state.get("mk1_gemini_models_v2", {})
+                cached_models = st.session_state.get("mk1_gemini_models_v3", {})
                 raw_model_list = cached_models.get(model_key_hash, [])
 
-                if active_key and st.button("🔍 사용 가능한 Gemini 모델 자동 조회", key="btn_fetch_models_v2"):
+                b_m1, b_m2 = st.columns(2)
+                with b_m1:
+                    fetch_clicked = bool(active_key) and st.button("🔍 모델 목록 자동 조회", key="btn_fetch_models_v3", use_container_width=True)
+                with b_m2:
+                    ping_clicked = bool(active_key) and st.button("⚡ 빠른 연결 테스트(최대 4개)", key="btn_ping_models_v3", use_container_width=True)
+
+                if fetch_clicked:
                     found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
                     if m_err:
                         st.warning(m_err)
                     else:
                         cached_models[model_key_hash] = found_models
-                        st.session_state["mk1_gemini_models_v2"] = cached_models
+                        st.session_state["mk1_gemini_models_v3"] = cached_models
                         raw_model_list = found_models
-                        st.success(f"사용 가능한 모델 {len(found_models)}개를 불러왔습니다.")
+                        st.success(f"사용 가능한 후보 모델 {len(found_models)}개를 불러왔습니다.")
 
+                alive_models = [m for m in raw_model_list if m not in dead_models]
                 model_list = (
-                    sorted(list(dict.fromkeys(raw_model_list)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
-                    if raw_model_list
+                    sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
+                    if alive_models
                     else []
                 )
 
+                if ping_clicked:
+                    if not model_list:
+                        found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
+                        if m_err or not found_models:
+                            st.warning(m_err or "조회된 모델이 없습니다.")
+                        else:
+                            cached_models[model_key_hash] = found_models
+                            st.session_state["mk1_gemini_models_v3"] = cached_models
+                            raw_model_list = found_models
+                            alive_models = [m for m in raw_model_list if m not in dead_models]
+                            model_list = sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
+
+                    if model_list:
+                        test_targets = _pick_fallback_models("", model_list, dead_models, prefer_lite=prefer_lite, max_tries=4)
+                        ping_lines = []
+                        fastest = (None, 9999.0)
+                        with st.spinner("짧은 'OK' 요청으로 현재 살아있는 모델을 확인 중입니다..."):
+                            for tm in test_targets:
+                                ok, label, elapsed, code = ping_gemini_model(active_key, tm, timeout_sec=12)
+                                if code == 404:
+                                    dead_models.add(tm)
+                                ping_lines.append(f"- `{tm}`: {label}")
+                                if ok and elapsed < fastest[1]:
+                                    fastest = (tm, elapsed)
+                        st.session_state["mk1_ping_results"] = (model_key_hash, ping_lines, fastest[0])
+                        st.rerun()
+
+                if "mk1_ping_results" in st.session_state:
+                    p_hash, p_lines, p_fastest = st.session_state["mk1_ping_results"]
+                    if p_hash == model_key_hash:
+                        st.markdown("\n".join(p_lines))
+                        if p_fastest:
+                            st.success(f"추천 모델: `{p_fastest}` (드롭다운에서 선택하거나 Secrets의 `GEMINI_MODEL`에 고정하세요)")
+                        else:
+                            st.warning("지금 응답하는 모델이 없습니다. 구글 서버 혼잡이거나 키 한도 영향일 수 있으니 잠시 후 다시 테스트하세요.")
+
+                if dead_models:
+                    st.caption("제외된 404/종료 모델: " + ", ".join(sorted(dead_models)))
+
+                sel_key = f"mk1_model_sel_v3_{int(prefer_lite)}"
                 if model_list:
-                    default_idx = model_list.index(secret_model) if secret_model in model_list else 0
+                    if sel_key in st.session_state and st.session_state[sel_key] not in model_list:
+                        del st.session_state[sel_key]
+                    default_idx = model_list.index(secret_model) if (secret_model in model_list) else 0
                     selected_model = st.selectbox(
-                        "사용할 Gemini 모델",
+                        "사용할 Gemini 모델 (404 모델 자동 제외됨)",
                         model_list,
                         index=default_idx,
-                        key=f"mk1_model_sel_v2_{int(prefer_lite)}",
+                        key=sel_key,
                     )
                 else:
                     selected_model = st.text_input(
-                        "사용할 Gemini 모델 ID (비워두면 호출 시 자동 탐색)",
-                        value=secret_model,
-                        placeholder="비워두면 Lite/다른 세대 순 자동 탐색",
-                        key="mk1_model_txt_v2",
+                        "사용할 Gemini 모델 ID (비워두면 3.x Lite 우선 자동 탐색)",
+                        value=secret_model if secret_model not in dead_models else "",
+                        placeholder="비워두면 3.x Lite/Flash 순 자동 탐색",
+                        key="mk1_model_txt_v3",
                     ).strip()
 
             with cfg_c2:
@@ -761,47 +845,65 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     st.session_state["mk1_flash"] = ("error", auto_err or "모델을 자동 선택하지 못했습니다.")
                     st.rerun()
                 cached_models[model_key_hash] = auto_models
-                st.session_state["mk1_gemini_models_v2"] = cached_models
-                model_list = auto_models
+                st.session_state["mk1_gemini_models_v3"] = cached_models
+                model_list = [m for m in auto_models if m not in dead_models]
 
-            try_models = _pick_diverse_models(selected_model, model_list, prefer_lite=prefer_lite, max_tries=3)
+            try_models = _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=prefer_lite, max_tries=5)
+
+            if not try_models:
+                status_box.empty()
+                st.session_state["mk1_flash"] = ("error", "시도 가능한 모델이 남아 있지 않습니다. 새로고침 후 모델 목록을 다시 조회하세요.")
+                st.rerun()
 
             ai_draft, flagged, err_msg, used_model = None, [], "", ""
             tried_notes = []
             for idx_m, cand_model in enumerate(try_models):
-                status_box.info(
-                    f"⏳ [{idx_m + 1}/{len(try_models)}] `{cand_model}` 모델로 초안 생성 중... (최대 {read_timeout}초 대기)"
-                )
-                ai_draft, flagged, err_msg = generate_copy_with_gemini(
-                    active_key,
-                    cand_model,
-                    target_name,
-                    memo_str,
-                    s_price,
-                    ship_cost,
-                    legal_risk_dict,
-                    read_timeout=read_timeout,
-                )
-                if not err_msg:
-                    used_model = cand_model
+                max_local_tries = 2 if (idx_m == 0 and "lite" in cand_model.lower()) else 1
+                for local_try in range(max_local_tries):
+                    retry_txt = " (혼잡 재시도)" if local_try > 0 else ""
+                    status_box.info(
+                        f"⏳ [{idx_m + 1}/{len(try_models)}] `{cand_model}`{retry_txt} 호출 중... (최대 {read_timeout}초 대기)"
+                    )
+                    ai_draft, flagged, err_msg, status_code = generate_copy_with_gemini(
+                        active_key,
+                        cand_model,
+                        target_name,
+                        memo_str,
+                        s_price,
+                        ship_cost,
+                        legal_risk_dict,
+                        read_timeout=read_timeout,
+                    )
+                    if not err_msg:
+                        used_model = cand_model
+                        break
+                    if status_code == 404:
+                        dead_models.add(cand_model)
+                        tried_notes.append(f"- `{cand_model}`: 사용 불가(404) — 자동 제외됨")
+                        break
+                    if status_code in (401, 403):
+                        tried_notes.append(f"- `{cand_model}`: {err_msg}")
+                        break
+                    if status_code == 503 and local_try + 1 < max_local_tries:
+                        time.sleep(2)
+                        continue
+                    tried_notes.append(f"- `{cand_model}`: {err_msg}")
                     break
-                short_err = err_msg.split("—")[0].strip()[:60]
-                tried_notes.append(f"{cand_model}: {short_err}")
-                is_temp_err = any(
-                    tok in err_msg
-                    for tok in ["HTTP 503", "HTTP 500", "HTTP 504", "(429)", "시간 초과", "Timeout", "ReadTimeout", "ConnectionError", "통신 오류"]
-                )
-                if not is_temp_err:
+
+                if used_model:
                     break
-                if "시간 초과" not in err_msg and "Timeout" not in err_msg and idx_m < len(try_models) - 1:
-                    time.sleep(1)
+                if status_code in (401, 403):
+                    break
+
             status_box.empty()
 
-        if err_msg:
-            tried_summary = " / ".join(tried_notes) if tried_notes else ", ".join(try_models)
+        if err_msg and not used_model:
+            details = "\n".join(tried_notes) if tried_notes else f"- {err_msg}"
             st.session_state["mk1_flash"] = (
                 "error",
-                f"{err_msg} (시도 내역: {tried_summary} — 설정창에서 대기시간을 늘리거나 드롭다운에서 Lite·다른 세대 모델을 직접 선택해 보세요.)",
+                "모든 후보 모델 호출에 실패했습니다.\n"
+                + details
+                + "\n\n💡 대부분 구글 서버 일시 혼잡(503) 또는 무료/공유 키 한도 영향입니다. 설정창의 `⚡ 빠른 연결 테스트`를 눌러보시거나 잠시 후 다시 시도하세요. 아래 입력칸의 자동 초안은 바로 수정해 쓸 수 있습니다.",
             )
         else:
             drafts[prod_sig] = ai_draft
@@ -810,7 +912,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 flagged_map[prod_sig] = flagged
             else:
                 flagged_map.pop(prod_sig, None)
-            fallback_note = f" (지연·혼잡으로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
+            fallback_note = f" (혼잡·오류로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
             st.session_state["mk1_flash"] = (
                 "success",
                 f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 5종 템플릿 초안을 채웠습니다.{fallback_note}",
