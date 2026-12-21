@@ -1,7 +1,7 @@
-import time
 import hashlib
 import json
 import re
+import time
 import requests
 import streamlit as st
 
@@ -676,22 +676,44 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             st.rerun()
         target_name = cur_draft.get("p_name", p_name) or p_name
         with st.spinner("Gemini가 카테고리를 분석하고 참고 문구 초안을 작성 중입니다..."):
-            use_model = selected_model
-            if not use_model:
+            if not model_list:
                 auto_models, auto_err = fetch_available_gemini_models(active_key)
                 if auto_err or not auto_models:
                     st.session_state["mk1_flash"] = ("error", auto_err or "모델을 자동 선택하지 못했습니다.")
                     st.rerun()
                 cached_models[model_key_hash] = auto_models
                 st.session_state["mk1_gemini_models"] = cached_models
-                use_model = auto_models[0]
+                model_list = auto_models
 
-            ai_draft, flagged, err_msg = generate_copy_with_gemini(
-                active_key, use_model, target_name, memo_str, s_price, ship_cost, legal_risk_dict
-            )
+            # 선택한 모델을 1순위로 두고, 실패(503/500/504/429/시간초과) 시 다음 모델 최대 2개를 자동 시도
+            try_models = []
+            if selected_model:
+                try_models.append(selected_model)
+            for m_cand in model_list:
+                if m_cand not in try_models:
+                    try_models.append(m_cand)
+            try_models = try_models[:3]
+
+            ai_draft, flagged, err_msg, used_model = None, [], "", ""
+            for idx_m, cand_model in enumerate(try_models):
+                ai_draft, flagged, err_msg = generate_copy_with_gemini(
+                    active_key, cand_model, target_name, memo_str, s_price, ship_cost, legal_risk_dict
+                )
+                if not err_msg:
+                    used_model = cand_model
+                    break
+                is_temp_err = any(tok in err_msg for tok in ["HTTP 503", "HTTP 500", "HTTP 504", "(429)", "Timeout", "ConnectionError"])
+                if not is_temp_err:
+                    break
+                if idx_m < len(try_models) - 1:
+                    time.sleep(1)
 
         if err_msg:
-            st.session_state["mk1_flash"] = ("error", err_msg)
+            tried_str = ", ".join(try_models)
+            st.session_state["mk1_flash"] = (
+                "error",
+                f"{err_msg} (시도한 모델: {tried_str} — 잠시 후 다시 시도하거나 아래 기본 자동 초안을 먼저 수정해 쓰세요.)",
+            )
         else:
             drafts[prod_sig] = ai_draft
             vers[prod_sig] = vers.get(prod_sig, 0) + 1
@@ -699,9 +721,10 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 flagged_map[prod_sig] = flagged
             else:
                 flagged_map.pop(prod_sig, None)
+            fallback_note = f" (기존 모델 혼잡으로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
             st.session_state["mk1_flash"] = (
                 "success",
-                f"✨ Gemini({use_model})가 [{ai_draft.get('category', '')}] 기준으로 5종 템플릿 초안을 채웠습니다. 아래 입력칸과 참고 포인트를 확인·수정해 활용하세요.",
+                f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 5종 템플릿 초안을 채웠습니다.{fallback_note}",
             )
         st.rerun()
 
