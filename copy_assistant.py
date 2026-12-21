@@ -1,7 +1,9 @@
+import base64
 import hashlib
 import json
 import re
 import time
+from io import BytesIO
 import requests
 import streamlit as st
 
@@ -334,6 +336,9 @@ def build_rule_draft(p_name, memo_str, s_price, ship_cost=0):
         "coupon_text": coupon_line,
         "category": cat,
         "source": "rule",
+        "img_count": 0,
+        "gosi_dict": {},
+        "gosi_text": "",
         "caution_notes": cautions,
     }
     draft.update(base)
@@ -380,7 +385,6 @@ def _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=T
     if selected_model:
         _add(selected_model)
 
-    # 1순위: 3.x 이상 Lite -> 3.x 이상 일반 Flash (2.x 구세대보다 우선)
     for m in pool:
         major, _ = _parse_major_ver(m)
         if major >= 3 and "lite" in m.lower():
@@ -391,11 +395,85 @@ def _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=T
         if major >= 3 and "flash" in m.lower() and "lite" not in m.lower():
             _add(m)
 
-    # 2순위: 그 외 살아있는 모델
     for m in pool:
         _add(m)
 
     return ordered[:max_tries]
+
+
+def _guess_mime(filename, raw_type=""):
+    low = (filename or "").lower()
+    if low.endswith(".png"):
+        return "image/png"
+    if low.endswith(".webp"):
+        return "image/webp"
+    if low.endswith(".jpg") or low.endswith(".jpeg"):
+        return "image/jpeg"
+    if raw_type and str(raw_type).startswith("image/"):
+        return str(raw_type)
+    return "image/jpeg"
+
+
+def _prepare_image_parts(uploaded_files, max_count=3, max_raw_bytes=3_500_000):
+    parts = []
+    warnings = []
+    if not uploaded_files:
+        return parts, warnings
+
+    if len(uploaded_files) > max_count:
+        warnings.append(f"사진은 최대 {max_count}장까지만 함께 분석합니다. 앞쪽 {max_count}장만 사용했습니다.")
+
+    for uf in uploaded_files[:max_count]:
+        try:
+            raw = uf.getvalue()
+            if not raw:
+                warnings.append(f"`{uf.name}` 파일이 비어 있어 건너뛰었습니다.")
+                continue
+            mime = _guess_mime(uf.name, getattr(uf, "type", ""))
+
+            # 3.5MB를 넘는 대용량 파일만 가볍게 압축 (세로로 긴 상세표 글씨 보존)
+            if len(raw) > max_raw_bytes:
+                try:
+                    from PIL import Image, ImageOps
+
+                    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                    im = Image.open(BytesIO(raw))
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode in ("RGBA", "LA", "P"):
+                        rgba = im.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        im = bg
+                    else:
+                        im = im.convert("RGB")
+
+                    w, h = im.size
+                    if h > int(w * 1.8):
+                        if w > 1200:
+                            im = im.resize((1200, int(h * (1200 / w))), resample)
+                    elif max(w, h) > 1600:
+                        im.thumbnail((1600, 1600), resample)
+
+                    out = BytesIO()
+                    im.save(out, format="JPEG", quality=85, optimize=True)
+                    raw = out.getvalue()
+                    mime = "image/jpeg"
+                except Exception:
+                    pass
+
+            if len(raw) > 8_000_000:
+                warnings.append(f"`{uf.name}` 용량이 8MB를 초과해 건너뛰었습니다. 정보표 영역만 캡처해 올려 주세요.")
+                continue
+
+            parts.append({
+                "name": uf.name,
+                "mime_type": mime,
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+            })
+        except Exception as e:
+            warnings.append(f"`{uf.name}` 읽기 실패: {type(e).__name__}")
+
+    return parts, warnings
 
 
 def fetch_available_gemini_models(api_key, prefer_lite=True):
@@ -469,7 +547,17 @@ def _sanitize_memo_for_prompt(memo_str):
     return s[:400]
 
 
-def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship_cost, legal_risk_dict, read_timeout=30):
+def generate_copy_with_gemini(
+    api_key,
+    model_id,
+    p_name,
+    memo_str,
+    s_price,
+    ship_cost,
+    legal_risk_dict,
+    read_timeout=45,
+    image_parts=None,
+):
     facts = _extract_facts(p_name, memo_str, ship_cost)
     safe_memo = _sanitize_memo_for_prompt(memo_str)
     banned_str = ", ".join(legal_risk_dict.keys()) if legal_risk_dict else ""
@@ -480,28 +568,58 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
     shelf_str = facts["shelf_life"] or "미확인"
     cutoff_str = facts["cutoff"] or "미확인"
 
+    if image_parts:
+        image_block = (
+            f"\n[첨부 사진 안내]\n"
+            f"- 상품·상세정보표 사진 {len(image_parts)}장이 첨부되어 있다.\n"
+            f"- 사진 속 텍스트·수치(제품명, 브랜드, 식품유형, 품목보고번호, 내용량/구성, 원재료명 및 함량, 영양정보, 알레르기 유발물질, 동일 제조시설 주의, 소비기한, 보관방법, 포장재질, 업소명 및 소재지, 반품·교환/고객센터, 주의·신고 안내 등)를 정확히 읽어 `gosi` 객체에 원문 그대로 정리해라.\n"
+            f"- 비식품(공산품)이라면 사진에서 확인되는 품명·모델명·KC인증번호·규격·재질·제조자·원산지·취급주의사항을 `gosi`에 넣어라.\n"
+            f"- 사진에서 흐리거나 보이지 않는 항목은 절대 추측하지 말고 \"확인 필요\"로 적어라.\n"
+            f"- 중요: 영양정보표에 적힌 '콜레스테롤' 같은 법정 사실 표기는 `gosi`에만 그대로 옮겨 적고, 홍보 문구(`p_sub`, `feat1~3`, `comp_*`, `q/a`, `promo_*`, `naver_points`)에는 효능·건강기능성 표현이나 금지어를 절대 쓰지 마라.\n"
+        )
+        gosi_schema = """  "gosi": {
+    "제품명 / 브랜드": "사진에서 읽은 값 (없으면 확인 필요)",
+    "식품 유형 (또는 품목)": "사진에서 읽은 값",
+    "품목보고번호 (또는 인증번호)": "사진에서 읽은 값",
+    "내용량 / 구성": "사진에서 읽은 값",
+    "원재료명 및 함량 (또는 소재/재질)": "사진 원문 그대로",
+    "영양정보": "사진 원문 그대로 (비식품이면 생략 가능)",
+    "알레르기 유발물질": "사진 원문 그대로 (비식품이면 생략 가능)",
+    "동일 제조시설 주의": "있을 경우 원문 그대로",
+    "소비기한 (사진 기준)": "사진에 보일 경우 기재",
+    "보관방법": "사진 원문 그대로",
+    "포장재질": "있을 경우 기재",
+    "업소명 및 소재지 (또는 제조자/수입자)": "사진 원문 그대로",
+    "반품·교환 / 고객센터": "사진 원문 그대로",
+    "기타 주의·신고 안내": "캔 뚜껑 주의, 국번없이 1399 등"
+  },"""
+    else:
+        image_block = ""
+        gosi_schema = '  "gosi": {},'
+
     prompt = f"""
 너는 한국 스마트스토어 위탁판매 상품 카피 초안 보조자다.
-아래 상품 정보만으로 카테고리를 스스로 판단하고,
-① 5종 인포그래픽 편집용 문구(③번 후기형 제외)와
-② 네이버 스마트에디터 ONE 상세페이지 참고 포인트를 간결한 JSON 객체로 작성해라.
+아래 상품 정보(및 첨부 사진이 있을 경우 사진 속 내용)로 카테고리를 스스로 판단하고,
+① 5종 인포그래픽 편집용 문구(③번 후기형 제외),
+② 네이버 스마트에디터 ONE 상세페이지 참고 포인트,
+③ 상품정보제공고시 추출 내용(`gosi`)을 순수 JSON 객체로 작성해라.
 
 [상품 정보 (내부 원가·공급사 코드는 절대 언급하지 마)]
 - 상품명: {p_name}
 - 판매가: {int(s_price):,}원
 - 기본 배송비(참고): {int(ship_cost):,}원
-- 원산지(추출): {origin_str}
-- 용량·구성(추출): {vol_str}
-- 소비기한/유통기한(추출): {shelf_str}
-- 출고 마감(추출): {cutoff_str}
+- 원산지(시트 추출): {origin_str}
+- 용량·구성(시트 추출): {vol_str}
+- 소비기한/유통기한(시트 추출): {shelf_str}
+- 출고 마감(시트 추출): {cutoff_str}
 - 판매준수가(있을 경우 이하 할인 금지): {min_price_str}
 - 정제된 참고 메모: {safe_memo or "없음"}
-
+{image_block}
 [절대 준수 규칙]
-1. 정보에 없는 스펙(인증번호, HACCP, 유기농, 등급, 원재료 함량, 정확한 사이즈 등)은 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
-2. 아래 금지어는 어떤 필드에도 쓰지 마라: {banned_str}
+1. 시트와 사진 어디에도 없는 스펙(인증번호, HACCP, 유기농, 등급, 원재료 함량, 정확한 사이즈 등)은 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
+2. 아래 금지어는 홍보 필드(`p_sub`, `badge_text`, `feat*`, `spec*`, `comp*`, `q*`, `a*`, `promo_*`, `coupon_text`, `stock_limit`, `naver_points`)에 쓰지 마라: {banned_str}
 3. 일반식품이라면 효능·건강기능성·질병 예방 표현을 빼고 맛·향·요리 활용·보관 편의·선물 구성 위주로 작성해라.
-4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백한 쇼핑몰 톤으로 모든 문장을 짧게 핵심만 작성해라.
+4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백한 쇼핑몰 톤으로 모든 문장을 간결하게 작성해라.
 5. 판매준수가가 있다면 준수가 미만 할인이나 과도한 쿠폰 문구를 쓰지 마라.
 6. ship_info는 반드시 다음 중 하나만 선택해라: {ship_opts_json}
 7. 반드시 아래 키를 모두 가진 순수 JSON 객체 하나만 반환해라 (마크다운 설명 금지):
@@ -545,9 +663,20 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
   "caution_notes": [
     "도매처 상세에서 꼭 확인할 사항 1",
     "확인 사항 2"
-  ]
+  ],
+{gosi_schema}
+  "dummy_end": ""
 }}
 """.strip()
+
+    content_parts = [{"text": prompt}]
+    for ip in (image_parts or []):
+        content_parts.append({
+            "inlineData": {
+                "mimeType": ip["mime_type"],
+                "data": ip["data_b64"],
+            }
+        })
 
     try:
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
@@ -555,9 +684,9 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
             endpoint,
             headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
             json={
-                "contents": [{"parts": [{"text": prompt}]}],
+                "contents": [{"parts": content_parts}],
                 "generationConfig": {
-                    "temperature": 0.4,
+                    "temperature": 0.35,
                     "responseMimeType": "application/json",
                 },
             },
@@ -621,21 +750,49 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
 
         if isinstance(parsed.get("naver_points"), list) and parsed["naver_points"]:
             base["naver_points"] = [_clean_text(x, 180) for x in parsed["naver_points"][:6] if _clean_text(x)]
+
+        # 사진 기반 상품정보제공고시 정리 (사실 표기용이므로 홍보 금지어 검사 대상에서 분리)
+        gosi_raw = parsed.get("gosi")
+        gosi_clean = {}
+        if isinstance(gosi_raw, dict):
+            for gk, gv in gosi_raw.items():
+                k_str = _clean_text(gk, max_len=50)
+                v_str = _clean_text(gv, max_len=700)
+                if k_str and v_str:
+                    gosi_clean[k_str] = v_str
+        elif isinstance(gosi_raw, str) and gosi_raw.strip():
+            gosi_clean["추출 정보"] = gosi_raw.strip()[:2000]
+
+        base["gosi_dict"] = gosi_clean
+        base["gosi_text"] = "\n".join([f"• {k}: {v}" for k, v in gosi_clean.items()])
+        base["img_count"] = len(image_parts or [])
+
+        rule_cautions = base["caution_notes"]
         if isinstance(parsed.get("caution_notes"), list) and parsed["caution_notes"]:
             merged_cautions = [_clean_text(x, 180) for x in parsed["caution_notes"][:5] if _clean_text(x)]
-            for c_rule in base["caution_notes"]:
+            for c_rule in rule_cautions:
                 if c_rule not in merged_cautions:
                     merged_cautions.append(c_rule)
             base["caution_notes"] = merged_cautions
+
+        if image_parts:
+            c1 = "사진 추출 값(품목보고번호·함량·원산지·영양정보)은 화질에 따라 오타가 있을 수 있으니 원본 상세표·실물 라벨과 한 번 더 대조하세요."
+            if c1 not in base["caution_notes"]:
+                base["caution_notes"].insert(0, c1)
+            if any("소비기한" in k or "유통기한" in k for k in gosi_clean.keys()):
+                c2 = "사진의 소비기한은 촬영분 기준이므로 실제 입고·출고 물량에 따라 달라질 수 있습니다."
+                if c2 not in base["caution_notes"]:
+                    base["caution_notes"].insert(1, c2)
 
         # 후기형(③)은 허위 리뷰 방지를 위해 항상 플레이스홀더 유지
         base.update(REVIEW_PLACEHOLDERS)
         base["source"] = f"gemini:{model_id}"
 
-        # 생성 결과 금지어 재검수
+        # 생성 결과 금지어 재검수 (홍보 문구·참고 포인트 대상, gosi 사실 표기 제외)
         flagged = []
         if legal_risk_dict:
-            all_joined = " ".join([str(base.get(k, "")) for k in text_keys] + base.get("naver_points", []))
+            promo_keys = [k for k in text_keys if k != "category"]
+            all_joined = " ".join([str(base.get(k, "")) for k in promo_keys] + base.get("naver_points", []))
             for bw, (reason, alt) in legal_risk_dict.items():
                 if bw in all_joined:
                     flagged.append(f"`{bw}` ({reason} → `{alt}`)")
@@ -662,6 +819,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
         vers[prod_sig] = 0
 
     cur_draft = drafts[prod_sig]
+    sig_hash = hashlib.md5(prod_sig.encode()).hexdigest()[:8]
 
     if "mk1_flash" in st.session_state:
         lvl, msg = st.session_state.pop("mk1_flash")
@@ -678,151 +836,185 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
     with st.container(border=True):
         top_l, top_r = st.columns([1.4, 1.0])
         with top_l:
-            src_label = (
-                "⚡ 앱 자체 카테고리 자동 초안"
-                if cur_draft.get("source") == "rule"
-                else f"✨ Gemini AI 초안 ({cur_draft.get('source', '').replace('gemini:', '')})"
-            )
-            st.markdown(f"**🤖 자동 문구 도우미** · 감지 카테고리: **`{cur_draft.get('category', '일반')}`** · 현재 상태: `{src_label}`")
+            raw_src = str(cur_draft.get("source", "rule"))
+            if raw_src == "rule":
+                src_label = "⚡ 앱 자체 카테고리 자동 초안"
+            else:
+                clean_m = raw_src.replace("gemini:", "")
+                img_n = int(cur_draft.get("img_count", 0))
+                img_tag = f" · 사진 {img_n}장 반영" if img_n > 0 else ""
+                src_label = f"✨ Gemini AI 초안 ({clean_m}{img_tag})"
+            st.markdown(f"**🤖 자동 문구 도우미** · 감지 카테고리: **`{cur_draft.get('category', '일반')}`** · 상태: `{src_label}`")
+
+        # 사진 업로더 (최대 3장)
+        uploaded_imgs = st.file_uploader(
+            "📸 [선택] 상품 · 상세정보표 사진 업로드 (최대 3장 · JPG/PNG/WebP)",
+            type=["jpg", "jpeg", "png", "webp"],
+            accept_multiple_files=True,
+            key=f"mk1_imgs_{sig_hash}",
+            help="대표 사진과 하단 정보표(원재료·영양성분·소비기한) 캡처본을 따로 올리시면 작은 글씨 인식 정확도가 올라갑니다.",
+        )
+        if uploaded_imgs:
+            preview_files = uploaded_imgs[:3]
+            p_cols = st.columns(len(preview_files))
+            for idx_p, pf in enumerate(preview_files):
+                with p_cols[idx_p]:
+                    try:
+                        st.image(pf.getvalue(), caption=f"{pf.name[:18]}", width=120)
+                    except Exception:
+                        st.caption(f"🖼️ {pf.name}")
+            if len(uploaded_imgs) > 3:
+                st.caption("⚠️ 4장 이상 선택하셨습니다. 앞쪽 3장만 함께 분석합니다.")
+        else:
+            st.caption("💡 사진 없이 눌러도 시트 정보로 초안을 생성하며, 상세표 사진을 올리면 원재료·영양성분·고시 항목까지 함께 추출합니다.")
+
         with top_r:
             btn_c1, btn_c2 = st.columns(2)
             with btn_c1:
+                ai_btn_label = f"✨ 사진({min(len(uploaded_imgs), 3)}장)+초안 생성" if uploaded_imgs else "✨ Gemini로 맞춤 초안 생성"
                 run_ai_click = st.button(
-                    "✨ Gemini로 맞춤 초안 생성",
+                    ai_btn_label,
                     type="primary",
                     use_container_width=True,
-                    key=f"btn_ai_{hashlib.md5(prod_sig.encode()).hexdigest()[:8]}",
+                    key=f"btn_ai_{sig_hash}",
                 )
             with btn_c2:
                 reset_rule_click = st.button(
                     "↺ 시트 기준 초안 초기화",
                     use_container_width=True,
-                    key=f"btn_rst_{hashlib.md5(prod_sig.encode()).hexdigest()[:8]}",
+                    key=f"btn_rst_{sig_hash}",
                 )
 
-        with st.expander("⚙️ Gemini API 설정 & 네이버 상세페이지 작성 참고 포인트 보기", expanded=not bool(secret_key)):
-            cfg_c1, cfg_c2 = st.columns(2)
-            with cfg_c1:
-                if secret_key:
-                    st.caption("🔐 Streamlit Secrets에서 `GEMINI_API_KEY`가 감지되었습니다.")
-                    active_key = secret_key
-                else:
-                    active_key = st.text_input(
-                        "임시 Gemini API 키 입력 (저장되지 않음 · Secrets 등록 권장)",
-                        type="password",
-                        key="mk1_temp_gemini_key",
-                        help="Streamlit Cloud → Manage app → Settings → Secrets에 GEMINI_API_KEY = \"...\"로 넣으면 매번 입력하지 않아도 됩니다.",
-                    )
+        if flagged_map.get(prod_sig):
+            st.error("🚨 **홍보 초안 내 주의·금지어 감지 (직접 수정 권장):** " + ", ".join(flagged_map[prod_sig]))
 
+        has_gosi = bool(cur_draft.get("gosi_text"))
+        with st.expander("📋 추출된 상품정보제공고시 · 네이버 상세페이지 참고 포인트 (우측 상단 버튼으로 복사)", expanded=has_gosi):
+            if has_gosi:
+                st.markdown("**📑 사진에서 추출한 상품정보제공고시 / 라벨 정보 (네이버 등록 시 참고)**")
+                st.code(cur_draft["gosi_text"], language=None)
+                st.caption("⚠️ 작은 글씨 오탈자·입고 로트별 소비기한 차이를 원본 상세표 및 실물 라벨과 한 번 더 대조하세요.")
+                st.markdown("---")
+            st.markdown("**📝 네이버 스마트에디터 ONE 상세페이지 작성 참고 포인트**")
+            naver_pts = cur_draft.get("naver_points", [])
+            naver_txt = "\n".join([f"- {pt}" for pt in naver_pts])
+            st.code(f"[{cur_draft.get('category', '')}] {cur_draft.get('p_name', p_name)}\n\n{naver_txt}", language=None)
+            if cur_draft.get("caution_notes"):
+                st.caption("⚠️ 발행 전 체크: " + " / ".join(cur_draft["caution_notes"]))
+
+        with st.expander("⚙️ Gemini API 설정 (키 · 모델 선택 · 빠른 연결 테스트)", expanded=not bool(secret_key)):
+            if secret_key:
+                st.caption("🔐 Streamlit Secrets에서 `GEMINI_API_KEY`가 감지되었습니다.")
+                active_key = secret_key
+            else:
+                active_key = st.text_input(
+                    "임시 Gemini API 키 입력 (저장되지 않음 · Secrets 등록 권장)",
+                    type="password",
+                    key="mk1_temp_gemini_key",
+                    help="Streamlit Cloud → Manage app → Settings → Secrets에 GEMINI_API_KEY = \"...\"로 넣으면 매번 입력하지 않아도 됩니다.",
+                )
+
+            cfg_l, cfg_r = st.columns(2)
+            with cfg_l:
                 prefer_lite = st.checkbox(
                     "⚡ 빠른 Lite 모델 우선 선택 (3.x 계열 우선)",
                     value=True,
-                    key="mk1_prefer_lite_v3",
+                    key="mk1_prefer_lite_v4",
                 )
+            with cfg_r:
                 read_timeout = st.slider(
                     "⏱️ 모델당 최대 응답 대기시간 (초)",
                     min_value=15,
                     max_value=120,
-                    value=30,
+                    value=45,
                     step=5,
-                    key="mk1_read_timeout_v3",
+                    key="mk1_read_timeout_v4",
                 )
 
-                model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
-                cached_models = st.session_state.get("mk1_gemini_models_v3", {})
-                raw_model_list = cached_models.get(model_key_hash, [])
+            model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
+            cached_models = st.session_state.get("mk1_gemini_models_v4", {})
+            raw_model_list = cached_models.get(model_key_hash, [])
 
-                b_m1, b_m2 = st.columns(2)
-                with b_m1:
-                    fetch_clicked = bool(active_key) and st.button("🔍 모델 목록 자동 조회", key="btn_fetch_models_v3", use_container_width=True)
-                with b_m2:
-                    ping_clicked = bool(active_key) and st.button("⚡ 빠른 연결 테스트(최대 4개)", key="btn_ping_models_v3", use_container_width=True)
+            b_m1, b_m2 = st.columns(2)
+            with b_m1:
+                fetch_clicked = bool(active_key) and st.button("🔍 모델 목록 자동 조회", key="btn_fetch_models_v4", use_container_width=True)
+            with b_m2:
+                ping_clicked = bool(active_key) and st.button("⚡ 빠른 연결 테스트(최대 4개)", key="btn_ping_models_v4", use_container_width=True)
 
-                if fetch_clicked:
+            if fetch_clicked:
+                found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
+                if m_err:
+                    st.warning(m_err)
+                else:
+                    cached_models[model_key_hash] = found_models
+                    st.session_state["mk1_gemini_models_v4"] = cached_models
+                    raw_model_list = found_models
+                    st.success(f"사용 가능한 후보 모델 {len(found_models)}개를 불러왔습니다.")
+
+            alive_models = [m for m in raw_model_list if m not in dead_models]
+            model_list = (
+                sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
+                if alive_models
+                else []
+            )
+
+            if ping_clicked:
+                if not model_list:
                     found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
-                    if m_err:
-                        st.warning(m_err)
+                    if m_err or not found_models:
+                        st.warning(m_err or "조회된 모델이 없습니다.")
                     else:
                         cached_models[model_key_hash] = found_models
-                        st.session_state["mk1_gemini_models_v3"] = cached_models
+                        st.session_state["mk1_gemini_models_v4"] = cached_models
                         raw_model_list = found_models
-                        st.success(f"사용 가능한 후보 모델 {len(found_models)}개를 불러왔습니다.")
+                        alive_models = [m for m in raw_model_list if m not in dead_models]
+                        model_list = sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
 
-                alive_models = [m for m in raw_model_list if m not in dead_models]
-                model_list = (
-                    sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
-                    if alive_models
-                    else []
-                )
-
-                if ping_clicked:
-                    if not model_list:
-                        found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
-                        if m_err or not found_models:
-                            st.warning(m_err or "조회된 모델이 없습니다.")
-                        else:
-                            cached_models[model_key_hash] = found_models
-                            st.session_state["mk1_gemini_models_v3"] = cached_models
-                            raw_model_list = found_models
-                            alive_models = [m for m in raw_model_list if m not in dead_models]
-                            model_list = sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
-
-                    if model_list:
-                        test_targets = _pick_fallback_models("", model_list, dead_models, prefer_lite=prefer_lite, max_tries=4)
-                        ping_lines = []
-                        fastest = (None, 9999.0)
-                        with st.spinner("짧은 'OK' 요청으로 현재 살아있는 모델을 확인 중입니다..."):
-                            for tm in test_targets:
-                                ok, label, elapsed, code = ping_gemini_model(active_key, tm, timeout_sec=12)
-                                if code == 404:
-                                    dead_models.add(tm)
-                                ping_lines.append(f"- `{tm}`: {label}")
-                                if ok and elapsed < fastest[1]:
-                                    fastest = (tm, elapsed)
-                        st.session_state["mk1_ping_results"] = (model_key_hash, ping_lines, fastest[0])
-                        st.rerun()
-
-                if "mk1_ping_results" in st.session_state:
-                    p_hash, p_lines, p_fastest = st.session_state["mk1_ping_results"]
-                    if p_hash == model_key_hash:
-                        st.markdown("\n".join(p_lines))
-                        if p_fastest:
-                            st.success(f"추천 모델: `{p_fastest}` (드롭다운에서 선택하거나 Secrets의 `GEMINI_MODEL`에 고정하세요)")
-                        else:
-                            st.warning("지금 응답하는 모델이 없습니다. 구글 서버 혼잡이거나 키 한도 영향일 수 있으니 잠시 후 다시 테스트하세요.")
-
-                if dead_models:
-                    st.caption("제외된 404/종료 모델: " + ", ".join(sorted(dead_models)))
-
-                sel_key = f"mk1_model_sel_v3_{int(prefer_lite)}"
                 if model_list:
-                    if sel_key in st.session_state and st.session_state[sel_key] not in model_list:
-                        del st.session_state[sel_key]
-                    default_idx = model_list.index(secret_model) if (secret_model in model_list) else 0
-                    selected_model = st.selectbox(
-                        "사용할 Gemini 모델 (404 모델 자동 제외됨)",
-                        model_list,
-                        index=default_idx,
-                        key=sel_key,
-                    )
-                else:
-                    selected_model = st.text_input(
-                        "사용할 Gemini 모델 ID (비워두면 3.x Lite 우선 자동 탐색)",
-                        value=secret_model if secret_model not in dead_models else "",
-                        placeholder="비워두면 3.x Lite/Flash 순 자동 탐색",
-                        key="mk1_model_txt_v3",
-                    ).strip()
+                    test_targets = _pick_fallback_models("", model_list, dead_models, prefer_lite=prefer_lite, max_tries=4)
+                    ping_lines = []
+                    fastest = (None, 9999.0)
+                    with st.spinner("짧은 'OK' 요청으로 현재 살아있는 모델을 확인 중입니다..."):
+                        for tm in test_targets:
+                            ok, label, elapsed, code = ping_gemini_model(active_key, tm, timeout_sec=12)
+                            if code == 404:
+                                dead_models.add(tm)
+                            ping_lines.append(f"- `{tm}`: {label}")
+                            if ok and elapsed < fastest[1]:
+                                fastest = (tm, elapsed)
+                    st.session_state["mk1_ping_results"] = (model_key_hash, ping_lines, fastest[0])
+                    st.rerun()
 
-            with cfg_c2:
-                st.markdown("**📝 네이버 스마트에디터 ONE 상세페이지 작성 참고 포인트**")
-                naver_pts = cur_draft.get("naver_points", [])
-                naver_txt = "\n".join([f"- {pt}" for pt in naver_pts])
-                st.code(f"[{cur_draft.get('category', '')}] {cur_draft.get('p_name', p_name)}\n\n{naver_txt}", language=None)
-                if cur_draft.get("caution_notes"):
-                    st.caption("⚠️ 발행 전 체크: " + " / ".join(cur_draft["caution_notes"]))
+            if "mk1_ping_results" in st.session_state:
+                p_hash, p_lines, p_fastest = st.session_state["mk1_ping_results"]
+                if p_hash == model_key_hash:
+                    st.markdown("\n".join(p_lines))
+                    if p_fastest:
+                        st.success(f"추천 모델: `{p_fastest}` (드롭다운에서 선택하거나 Secrets의 `GEMINI_MODEL`에 고정하세요)")
+                    else:
+                        st.warning("지금 응답하는 모델이 없습니다. 잠시 후 다시 테스트하세요.")
 
-        if flagged_map.get(prod_sig):
-            st.error("🚨 **초안 내 주의·금지어 감지 (직접 수정 권장):** " + ", ".join(flagged_map[prod_sig]))
+            if dead_models:
+                st.caption("제외된 404/종료 모델: " + ", ".join(sorted(dead_models)))
+
+            sel_key = f"mk1_model_sel_v4_{int(prefer_lite)}"
+            if model_list:
+                if sel_key in st.session_state and st.session_state[sel_key] not in model_list:
+                    del st.session_state[sel_key]
+                default_idx = model_list.index(secret_model) if (secret_model in model_list) else 0
+                selected_model = st.selectbox(
+                    "사용할 Gemini 모델 (404 모델 자동 제외됨)",
+                    model_list,
+                    index=default_idx,
+                    key=sel_key,
+                )
+            else:
+                selected_model = st.text_input(
+                    "사용할 Gemini 모델 ID (비워두면 3.x Lite 우선 자동 탐색)",
+                    value=secret_model if secret_model not in dead_models else "",
+                    placeholder="비워두면 3.x Lite/Flash 순 자동 탐색",
+                    key="mk1_model_txt_v4",
+                ).strip()
 
     if reset_rule_click:
         drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost)
@@ -835,9 +1027,11 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
         if not active_key:
             st.session_state["mk1_flash"] = ("warning", "Gemini API 키가 없습니다. 위 설정창에 임시 입력하거나 Streamlit Secrets에 GEMINI_API_KEY를 등록하세요.")
             st.rerun()
+
+        image_parts, img_warnings = _prepare_image_parts(uploaded_imgs, max_count=3)
         target_name = cur_draft.get("p_name", p_name) or p_name
         status_box = st.empty()
-        with st.spinner("Gemini가 카테고리를 분석하고 참고 문구 초안을 작성 중입니다..."):
+        with st.spinner("Gemini가 상품 정보와 사진을 분석해 초안을 작성 중입니다..."):
             if not model_list:
                 auto_models, auto_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
                 if auto_err or not auto_models:
@@ -845,7 +1039,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     st.session_state["mk1_flash"] = ("error", auto_err or "모델을 자동 선택하지 못했습니다.")
                     st.rerun()
                 cached_models[model_key_hash] = auto_models
-                st.session_state["mk1_gemini_models_v3"] = cached_models
+                st.session_state["mk1_gemini_models_v4"] = cached_models
                 model_list = [m for m in auto_models if m not in dead_models]
 
             try_models = _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=prefer_lite, max_tries=5)
@@ -855,6 +1049,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 st.session_state["mk1_flash"] = ("error", "시도 가능한 모델이 남아 있지 않습니다. 새로고침 후 모델 목록을 다시 조회하세요.")
                 st.rerun()
 
+            img_status_txt = f" · 사진 {len(image_parts)}장 포함" if image_parts else ""
             ai_draft, flagged, err_msg, used_model = None, [], "", ""
             tried_notes = []
             for idx_m, cand_model in enumerate(try_models):
@@ -862,7 +1057,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 for local_try in range(max_local_tries):
                     retry_txt = " (혼잡 재시도)" if local_try > 0 else ""
                     status_box.info(
-                        f"⏳ [{idx_m + 1}/{len(try_models)}] `{cand_model}`{retry_txt} 호출 중... (최대 {read_timeout}초 대기)"
+                        f"⏳ [{idx_m + 1}/{len(try_models)}] `{cand_model}`{retry_txt} 호출 중{img_status_txt}... (최대 {read_timeout}초 대기)"
                     )
                     ai_draft, flagged, err_msg, status_code = generate_copy_with_gemini(
                         active_key,
@@ -873,6 +1068,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                         ship_cost,
                         legal_risk_dict,
                         read_timeout=read_timeout,
+                        image_parts=image_parts,
                     )
                     if not err_msg:
                         used_model = cand_model
@@ -897,13 +1093,15 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
 
             status_box.empty()
 
+        warn_suffix = ("\n\n⚠️ 파일 안내: " + " / ".join(img_warnings)) if img_warnings else ""
         if err_msg and not used_model:
             details = "\n".join(tried_notes) if tried_notes else f"- {err_msg}"
             st.session_state["mk1_flash"] = (
                 "error",
                 "모든 후보 모델 호출에 실패했습니다.\n"
                 + details
-                + "\n\n💡 대부분 구글 서버 일시 혼잡(503) 또는 무료/공유 키 한도 영향입니다. 설정창의 `⚡ 빠른 연결 테스트`를 눌러보시거나 잠시 후 다시 시도하세요. 아래 입력칸의 자동 초안은 바로 수정해 쓸 수 있습니다.",
+                + warn_suffix
+                + "\n\n💡 사진 용량이 크거나 서버 혼잡(503)이 겹치면 대기시간을 늘리거나 정보표 영역만 캡처해 다시 시도하세요.",
             )
         else:
             drafts[prod_sig] = ai_draft
@@ -913,9 +1111,10 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             else:
                 flagged_map.pop(prod_sig, None)
             fallback_note = f" (혼잡·오류로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
+            photo_note = f" 사진 {len(image_parts)}장 분석 내용(고시·라벨)이 아래 복사용 박스에 정리되었습니다." if image_parts else ""
             st.session_state["mk1_flash"] = (
                 "success",
-                f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 5종 템플릿 초안을 채웠습니다.{fallback_note}",
+                f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 초안을 채웠습니다.{photo_note}{fallback_note}{warn_suffix}",
             )
         st.rerun()
 
