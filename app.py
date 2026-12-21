@@ -5,6 +5,7 @@ import requests
 from bs4 import BeautifulSoup
 import urllib3
 import re
+from io import StringIO
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 import calendar
@@ -20,7 +21,7 @@ now_kst = datetime.now(KST)
 today = now_kst.date()
 
 # ==========================================
-# 1. 핵심 데이터베이스 (시즌 기념일 / 지재권 금지어 / 블로그 금칙어 / KC인증 / 도서산간 / 클레임방어)
+# 1. 핵심 데이터베이스 (시즌 기념일 / 지재권·식품 금지어 / 블로그 금칙어 / KC인증 / 도서산간 / 클레임방어)
 # ==========================================
 SEASONAL_EVENTS = [
     {"month": 1, "day": 1, "name": "신정 / 새해 다짐 시즌", "items": "다이어리, 플래너, 홈트레이닝 용품, 독서대, 영양제 케이스", "keywords": "새해선물, 갓생템, 다이어리꾸미기, 홈트기구"},
@@ -58,6 +59,15 @@ LEGAL_RISK_DICT = {
     "거북목": ("의료적 질환명 사용 주의", "목 받침 / 바른 자세 스트레칭"),
     "최고": ("표시광고법 절대적 표현 주의", "프리미엄 / 베스트"),
     "최초": ("표시광고법 입증 필요 단어", "신개념 / 업그레이드형"),
+    # [식품표시광고법 금지어 - 일반식품/가공식품 주의]
+    "혈관": ("식품표시광고법 위반 위험 (일반식품 기능성 표현)", "고소한 풍미 / 일상 식단"),
+    "콜레스테롤": ("식품표시광고법 위반 위험 (건강기능식품 오인)", "깔끔한 식재료 / 가벼운 식사"),
+    "다이어트": ("식품표시광고법/과대광고 주의 (일반식품)", "가벼운 한 끼 / 식단 관리용"),
+    "면역력": ("식품표시광고법 위반 위험 (건강기능식품 오인)", "든든한 구성 / 선물용"),
+    "항산화": ("식품표시광고법 위반 위험 (기능성 표현)", "신선한 압착 오일 / 깊은 풍미"),
+    "노화방지": ("식품표시광고법 위반 위험 (질병예방·치료 오인)", "프리미엄 오일 / 홈쿡 필수템"),
+    "혈당": ("식품표시광고법 위반 위험 (건강기능식품 오인)", "간편한 스틱형 / 요리 활용"),
+    "피로회복": ("식품표시광고법 위반 위험 (의약품 오인)", "간편 섭취 / 활기찬 하루"),
 }
 
 BLOG_SPAM_WORDS = [
@@ -177,25 +187,59 @@ def get_upcoming_events(ref_date):
 upcoming_list = get_upcoming_events(today)
 
 # ==========================================
-# 2. 구글 시트 연동 설정
+# 2. 구글 시트 연동 설정 (에러 진단 + 빈 행/열 자동 정리 + 수수료 5.85% 통일)
 # ==========================================
+DEFAULT_FEE_RATE = 5.85  # 시트 메모 기준 통일 (매출 등급·유입 경로에 따라 변동 가능)
 SHEET_BASE_URL = "https://docs.google.com/spreadsheets/d/12g0e-ER14x2cyx2ipEAluZjHU5FAxUNpKIrg6sP1jiI"
-csv_url = f"{SHEET_BASE_URL}/export?format=csv&gid=0"
+PRODUCT_SHEET_NAME = "상품관리_및_장부"  # 구글 시트 하단 탭 이름이 다르면 여기만 수정하세요
+csv_url = f"{SHEET_BASE_URL}/gviz/tq?tqx=out:csv&sheet={quote(PRODUCT_SHEET_NAME)}"
+csv_url_fallback = f"{SHEET_BASE_URL}/export?format=csv&gid=0"
+
 monthly_sheet_name = quote("월별_수익지출_요약")
 monthly_csv_url = f"{SHEET_BASE_URL}/gviz/tq?tqx=out:csv&sheet={monthly_sheet_name}"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_data(url):
-    df = pd.read_csv(url)
-    df.columns = df.columns.str.strip()
-    return df
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    if "accounts.google.com" in resp.url or "<html" in resp.text[:200].lower():
+        raise ValueError("구글 시트 공유 권한이 '링크가 있는 모든 사용자(뷰어)'가 아닙니다.")
+    df_loaded = pd.read_csv(StringIO(resp.content.decode("utf-8-sig")))
+    df_loaded.columns = df_loaded.columns.astype(str).str.strip()
+    df_loaded = df_loaded.loc[:, ~df_loaded.columns.str.match(r"^Unnamed")]
+    df_loaded = df_loaded.dropna(how="all")
+    return df_loaded
+
+
+def extract_extra_urls(memo_text, primary_url=""):
+    if not memo_text or pd.isna(memo_text):
+        return []
+    found = re.findall(r"https?://[^\s,·)]+", str(memo_text))
+    prim = str(primary_url).strip()
+    return list(dict.fromkeys([u.strip() for u in found if u.strip() != prim]))
+
+
+def extract_min_price_warning(memo_text):
+    if not memo_text or pd.isna(memo_text):
+        return 0
+    txt = str(memo_text)
+    m_mult = re.search(r"판매준수가[^0-9]*[0-9,]+\s*[×xX*]\s*\d+\s*=\s*([0-9,]+)", txt)
+    if m_mult:
+        return int(m_mult.group(1).replace(",", ""))
+    m_single = re.search(r"판매준수가\s*([0-9,]+)\s*원", txt)
+    if m_single:
+        return int(m_single.group(1).replace(",", ""))
+    m_tag = re.search(r"준수가\s*[:：]?\s*([0-9,]+)\s*원", txt)
+    if m_tag:
+        return int(m_tag.group(1).replace(",", ""))
+    return 0
 
 
 # ==========================================
-# 3. 도매처 품절 · 가격인상 · 도매가 인하(특가 찬스) 역탐지 함수
+# 3. 도매처 품절 · 가격인상 · 도매가 인하(특가 찬스) · 로그인 벽 감지 함수
 # ==========================================
-def check_wholesale_status(url, recorded_wholesale_price=0, selling_price=0, fee_rate=5.6):
+def check_wholesale_status(url, recorded_wholesale_price=0, selling_price=0, fee_rate=DEFAULT_FEE_RATE, shipping_cost=0, deduct_shipping=True):
     if not url or pd.isna(url) or not str(url).startswith("http"):
         return "⚪ 링크 미입력", "도매처 URL을 입력해주세요."
 
@@ -229,16 +273,28 @@ def check_wholesale_status(url, recorded_wholesale_price=0, selling_price=0, fee
         if detected:
             return "🔴 품절/종료 의심", f"감지된 단어: {', '.join(detected[:3])}"
 
+        is_login_wall = (
+            ("로그인이 필요" in page_text)
+            or ("로그인 후" in page_text and "도매" in page_text)
+            or ("회원 전용" in page_text and "로그인" in page_text)
+        )
+        if is_login_wall:
+            return "🟡 로그인 필요 (수동확인)", "로그인해야 도매가·재고가 보이는 폐쇄형 도매처입니다. 링크를 열어 직접 확인하세요."
+
         if selling_price > 0 and recorded_wholesale_price > 0:
             est_fee = int(round(selling_price * (fee_rate / 100)))
-            est_margin = selling_price - recorded_wholesale_price - est_fee
+            eff_ship = shipping_cost if deduct_shipping else 0
+            est_margin = selling_price - recorded_wholesale_price - eff_ship - est_fee
             margin_pct = (est_margin / selling_price) * 100
             if margin_pct < 10.0:
-                return "🟠 역마진/저마진 주의", f"현재 마진율 {margin_pct:.1f}% (순수익 {est_margin:,}원) - 판매가 인상 권장!"
+                return "🟠 역마진/저마진 주의", f"현재 마진율 {margin_pct:.1f}% (순수익 {est_margin:,}원, 배송비 {eff_ship:,}원 반영) - 판매가 인상 권장!"
 
         if recorded_wholesale_price > 1000:
             price_matches = re.findall(r"([1-9][0-9]{0,2}(?:,[0-9]{3})+)\s*원", page_text)
             extracted_prices = [int(p.replace(",", "")) for p in price_matches]
+
+            if "domesin.com" in str(url).lower() and not extracted_prices:
+                return "🟡 도매의신 수동확인 권장", "비로그인 상태에서는 도매가·재고가 가려질 수 있어 직접 클릭 확인을 권장합니다."
 
             higher_candidates = [
                 p for p in extracted_prices
@@ -259,7 +315,7 @@ def check_wholesale_status(url, recorded_wholesale_price=0, selling_price=0, fee
                 save_amt = recorded_wholesale_price - drop_price
                 return "🔵 도매가 인하 찬스!", f"시트원가({recorded_wholesale_price:,}원) 대비 {drop_price:,}원(-{save_amt:,}원 인하) 감지! 카페 특가 이벤트 찬스!"
 
-        return "🟢 정상 판매중", "특이사항 없음 (정상 발주 가능)"
+        return "🟢 정상 판매중", "특이사항 없음 (단, 폐쇄형 도매몰은 주기적 수동 확인 권장)"
 
     except Exception as e:
         return "🟡 연결 지연/오류", f"수동 확인 필요 ({type(e).__name__})"
@@ -387,11 +443,18 @@ def render_copy_box(title_label, content_text, box_id, btn_color="#03c75a", heig
 # 5. 데이터 로드 및 사이드바 5대 워크스페이스 구성
 # ==========================================
 try:
+    sheet_load_error = None
+    sheet_load_warning = None
+
     with st.spinner("구글 시트 데이터를 불러오는 중입니다..."):
         try:
             df = load_data(csv_url)
-        except Exception:
-            df = pd.DataFrame()
+        except Exception as e1:
+            try:
+                df = load_data(csv_url_fallback)
+            except Exception as e2:
+                df = pd.DataFrame()
+                sheet_load_error = f"탭명({PRODUCT_SHEET_NAME}) 실패: {e1} / gid=0 실패: {e2}"
 
         try:
             df_monthly_raw = load_data(monthly_csv_url)
@@ -399,7 +462,15 @@ try:
             df_monthly_raw = pd.DataFrame()
 
     required_cols = ["상품명", "도매처링크", "도매원가", "판매가"]
+    if not df.empty and "상품명" in df.columns:
+        df = df[df["상품명"].notna() & (df["상품명"].astype(str).str.strip() != "")].reset_index(drop=True)
+
     if df.empty or not all(col in df.columns for col in required_cols):
+        if sheet_load_error:
+            sheet_load_warning = f"⚠️ 구글 시트 연동 실패 (임시 샘플 표시 중): {sheet_load_error}"
+        else:
+            sheet_load_warning = f"⚠️ 필수 열 누락 또는 빈 시트 (현재 읽힌 열: {list(df.columns)}) — 임시 샘플 표시 중"
+
         df = pd.DataFrame([
             {
                 "상품명": "캠핑용 초경량 감성 우드 롤테이블",
@@ -412,6 +483,7 @@ try:
                 "블로그홍보링크": "https://blog.naver.com/myblog/1001",
                 "누적판매수량": 18,
                 "광고및기타지출": 15000,
+                "메모": "",
             },
             {
                 "상품명": "차량용 무선 초강력 미니 청소기",
@@ -424,6 +496,7 @@ try:
                 "블로그홍보링크": "https://cafe.naver.com/mycafe/2002",
                 "누적판매수량": 25,
                 "광고및기타지출": 20000,
+                "메모": "",
             },
             {
                 "상품명": "충전식 손난로 보조배터리 10000mAh",
@@ -436,6 +509,7 @@ try:
                 "블로그홍보링크": "https://blog.naver.com/myblog/1003",
                 "누적판매수량": 42,
                 "광고및기타지출": 30000,
+                "메모": "",
             },
             {
                 "상품명": "크리스마스 미니 트리 LED 풀세트",
@@ -448,6 +522,7 @@ try:
                 "블로그홍보링크": "https://blog.naver.com/myblog/1004",
                 "누적판매수량": 30,
                 "광고및기타지출": 25000,
+                "메모": "",
             },
             {
                 "상품명": "겨울 방한 가습기 대용량 무드등",
@@ -460,14 +535,15 @@ try:
                 "블로그홍보링크": "https://cafe.naver.com/mycafe/2005",
                 "누적판매수량": 2,
                 "광고및기타지출": 18000,
+                "메모": "",
             },
         ])
 
     if df_monthly_raw.empty or "기준월" not in df_monthly_raw.columns:
         df_monthly_raw = pd.DataFrame([
-            {"기준월": "2026-09", "총매출액": 1850000, "도매원가합계": 1020000, "네이버수수료합계": 103600, "광고및기타지출": 80000, "최종순수익": 646400, "수익률": "34.9%"},
-            {"기준월": "2026-10", "총매출액": 2420000, "도매원가합계": 1310000, "네이버수수료합계": 135520, "광고및기타지출": 95000, "최종순수익": 879480, "수익률": "36.3%"},
-            {"기준월": "2026-11", "총매출액": 3082000, "도매원가합계": 1618300, "네이버수수료합계": 172592, "광고및기타지출": 100000, "최종순수익": 1191108, "수익률": "38.6%"},
+            {"기준월": "2026-09", "총매출액": 1850000, "도매원가합계": 1020000, "네이버수수료합계": 108225, "광고및기타지출": 80000, "최종순수익": 641775, "수익률": "34.7%"},
+            {"기준월": "2026-10", "총매출액": 2420000, "도매원가합계": 1310000, "네이버수수료합계": 141570, "광고및기타지출": 95000, "최종순수익": 873430, "수익률": "36.1%"},
+            {"기준월": "2026-11", "총매출액": 3082000, "도매원가합계": 1618300, "네이버수수료합계": 180297, "광고및기타지출": 100000, "최종순수익": 1183403, "수익률": "38.4%"},
         ])
 
     def clean_num(series, default=0):
@@ -480,6 +556,7 @@ try:
     df["배송비_num"] = clean_num(df.get("배송비"), 3000)
     df["누적판매수량_num"] = clean_num(df.get("누적판매수량"), 0)
     df["광고및기타지출_num"] = clean_num(df.get("광고및기타지출"), 0)
+    df["메모_str"] = df.get("메모", pd.Series([""] * len(df))).fillna("").astype(str)
 
     df["상품선택"] = (
         df.index.astype(str)
@@ -519,6 +596,8 @@ try:
             st.rerun()
 
     st.title("🛒 스마트스토어 위탁판매 & 블로그 올인원 ERP (56대 기능 마스터 완결판)")
+    if sheet_load_warning:
+        st.error(sheet_load_warning)
     golden_events = [e for e in upcoming_list if e["d_day"] <= 38]
     if golden_events:
         ge = golden_events[0]
@@ -543,19 +622,20 @@ try:
 
         with sub_guide:
             st.subheader("📖 스마트스토어 위탁판매 & 앱 200% 활용 마스터 가이드북")
-            st.write("처음 시작하실 때 헷갈리지 않도록 **① 예시 상품 리셋 방법**, **② 필수 연결 사이트 6곳 사용법**, **③ 물건 하나를 소싱해 올리는 A to Z 정석 순서**를 정리했습니다.")
+            st.write("처음 시작하실 때 헷갈리지 않도록 **① 예시 상품 리셋 및 시트 작성 규칙**, **② 필수 연결 사이트 6곳 사용법**, **③ 물건 하나를 소싱해 올리는 A to Z 정석 순서**를 정리했습니다.")
 
             g_col1, g_col2 = st.columns(2, gap="large")
             with g_col1:
                 with st.container(border=True):
-                    st.markdown("#### 🧹 STEP 1. 지금 적혀 있는 예시 상품(5개) 지우고 내 상품으로 리셋하는 법")
+                    st.markdown("#### 🧹 STEP 1. 구글 시트 리셋 & 연동 규칙 (오류 방지)")
                     st.markdown(
                         f"1. **[여기를 클릭해 내 구글 시트 열기]({SHEET_BASE_URL}/edit)**로 이동합니다.\n"
                         "2. 시트 우측 상단 녹색 **[공유]** 버튼 클릭 ➔ 일반 액세스를 **'링크가 있는 모든 사용자(뷰어)'**로 설정합니다.\n"
-                        "3. 하단 **`상품관리_및_장부`** 탭에서 **1행(녹색 제목 줄: `상품명`, `도매처명`... `예상순수익`)은 절대 지우지 마세요!**\n"
-                        "4. **2행~6행**에 적혀 있는 예시 상품 5줄 중 **A열~J열(`상품명`~`광고및기타지출`) 내용만 지우고** 대표님이 실제 소싱한 첫 상품을 2행부터 한 줄씩 입력합니다.\n"
-                        "   - ⚠️ **주의:** 맨 끝 **K열(`예상순수익`)**에는 자동 계산 수식이 들어 있으니 지우지 마시고 그대로 두세요!\n"
-                        "   - ⚠️ 시트 2행을 아예 빈칸(0개)으로 다 비워두면 앱이 '데이터가 없네?'라고 판단해 안전용 예시를 다시 띄웁니다. **반드시 내 첫 번째 상품 1개 이상을 2행에 적은 뒤** 왼쪽 사이드바의 **[🔄 구글 시트 데이터 새로고침]**을 누르세요!"
+                        "3. 하단 **`상품관리_및_장부`** 탭에서 **1행(제목 줄)**은 띄어쓰기 없이 유지하세요.\n"
+                        "   - 필수 4열: `상품명`, `도매처링크`, `도매원가`, `판매가` (전체 14열 권장: `상품명`, `도매처명`, `도매처링크`, `스마트스토어링크`, `도매원가`, `판매가`, `배송비`, `블로그홍보링크`, `누적판매수량`, `광고및기타지출`, `예상순수익`, `상품코드`, `예상 순마진(1개)`, `메모`)\n"
+                        "4. **2행**부터 실제 소싱 상품을 입력하고, K열(`예상순수익`) 수식은 지우지 마세요.\n"
+                        "5. 세트/조합 상품은 `메모` 칸에 **`[준수가: OO,OOO원]`**과 **보조 상품 URL(`https://...`)**을 함께 적어야 앱이 준수가 경고와 보조 상품 품절 스캔을 모두 수행합니다.\n"
+                        "6. 시트 수정 후 왼쪽 사이드바의 **[🔄 구글 시트 데이터 새로고침]** 버튼을 눌러 반영하세요."
                     )
 
                 with st.container(border=True):
@@ -573,14 +653,14 @@ try:
                 with st.container(border=True):
                     st.markdown("#### 🚀 STEP 3. 물건 하나를 골라 스마트스토어 & 블로그에 올리는 8단계 공식 순서")
                     st.markdown(
-                        "**1단계 [아이템 발굴]:** 본 메뉴 **[3. 연간 시즌 소싱 달력]**에서 현재 `D-25 ~ D-35(3~4주 전 황금 타이밍)`인 시즌 품목을 확인하고 도매매/오너클랜에서 상품을 찾습니다.\n\n"
-                        "**2단계 [안전·마진 판독]:** **[4. 소싱 GO/STOP 판독기]**와 **[5. KC인증 판독기]**에 상품명을 넣어 팔아도 안전한지, 마진이 남는지 5초 만에 검사합니다.\n\n"
-                        "**3단계 [묶음세트 & 판매가 설계]:** **[💰 5번 메뉴 ➔ 4번 탭(묶음세트 기획 스튜디오)]**에서 본품+사은품 세트 구성과 `19,800원` 같은 **심리적 단수 판매가**를 결정합니다.\n\n"
+                        "**1단계 [아이템 발굴]:** 본 메뉴 **[3. 연간 시즌 소싱 달력]**에서 현재 `D-25 ~ D-35(3~4주 전 황금 타이밍)`인 시즌 품목을 확인하고 도매처에서 상품을 찾습니다.\n\n"
+                        "**2단계 [안전·마진·권리 판독]:** **[4. 소싱 GO/STOP 판독기]**와 **[5. KC인증 판독기]**로 검사하고, 실존 브랜드는 온라인 판매 및 이미지 사용 허용 여부를 확인합니다. (로그인형 폐쇄 도매몰은 장바구니 합배송 여부도 직접 확인 권장)\n\n"
+                        "**3단계 [묶음세트 & 판매가 설계]:** **[💰 5번 메뉴 ➔ 4번 탭(묶음세트 기획 스튜디오)]**에서 본품+사은품 세트 구성과 `19,800원` 같은 **심리적 단수 판매가**를 결정합니다. (준수가 미만 쿠폰 할인 금지)\n\n"
                         "**4단계 [사진 세탁 & 썸네일 제작]:** 도매처 대표 사진을 다운받아 **[🎨 4번 메뉴 ➔ 4번 탭]**에서 **EXIF 세탁 & 1000x1000 배지 합성 썸네일(PNG)**로 저장합니다.\n\n"
                         "**5단계 [상세페이지 조립]:** **[🎨 4번 메뉴 ➔ 3·5번 탭]**에서 **'3초 후킹 브릿지 이미지'**와 **'배송/클레임 방어 필독 배너'**, 그리고 **'묶음세트 비교표 PNG'**를 다운받아 상세페이지에 넣습니다.\n\n"
-                        "**6단계 [상품명·태그·고시 입력]:** **[🎨 4번 메뉴 ➔ 6번 탭]**에서 **SEO 황금 상품명**과 **검색태그 10개**를 복사해 넣고, 본 메뉴 **[8. 상품정보제공고시 치트시트]**를 보고 10초 만에 상품 등록을 완료합니다!\n\n"
-                        "**7단계 [구글 시트 기록]:** 등록 완료된 내 스마트스토어 링크와 도매처 링크를 **구글 시트 2행**에 한 줄 적어 넣습니다.\n\n"
-                        "**8단계 [블로그·카페 홍보 폭발]:** **[🎨 4번 메뉴 ➔ 1·6·7번 탭]**에서 **UTM 추적 링크**가 심어진 **인포그래픽 카드 + 매거진 목차 + 저품질 통과 원고**를 복사해 골든타임 시간대에 블로그와 카페에 업로드합니다!"
+                        "**6단계 [상품명·태그·고시 입력]:** **[🎨 4번 메뉴 ➔ 6번 탭]**에서 **SEO 황금 상품명**과 **검색태그 10개**를 복사해 넣고, 본 메뉴 **[8. 상품정보제공고시 치트시트]**(일반식품은 식품 6대 항목 필수)를 참고해 상품 등록을 완료합니다.\n\n"
+                        "**7단계 [구글 시트 기록]:** 등록 완료된 내 스마트스토어 링크와 도매처 링크를 **구글 시트**에 기록합니다.\n\n"
+                        "**8단계 [블로그·카페 홍보 발행]:** **[🎨 4번 메뉴 ➔ 1·6·7번 탭]**에서 **UTM 추적 링크**가 심어진 **인포그래픽 카드 + 매거진 목차 + 금지어 통과 원고**를 골든타임 시간대에 발행합니다."
                     )
 
         with sub_s0:
@@ -588,7 +668,7 @@ try:
             rc1, rc2 = st.columns(2, gap="large")
             with rc1:
                 st.markdown("#### ☀️ 오전 루틴 (출근 직후 5분 — 품절 방어 & 발주)")
-                chk1 = st.checkbox("1️⃣ [2번 메뉴] 전체 상품 도매처 품절·가격인상·특가찬스 스캔 돌리기", value=False)
+                chk1 = st.checkbox("1️⃣ [2번 메뉴] 전체 상품 도매처 품절·가격인상·특가찬스 스캔 돌리기 (폐쇄몰은 수동 확인)", value=False)
                 chk2 = st.checkbox("2️⃣ [3번 메뉴] 도매처 마감 골든타임 확인 후 신규 주문 발주 변환 (도서산간·진상고객 체크)", value=False)
                 chk3 = st.checkbox("3️⃣ [2·3번 메뉴] 품절 발생 시 '1:1 대체상품 맞교환 유도' 또는 스토어 품절 & 블로그 링크 교체", value=False)
 
@@ -602,13 +682,13 @@ try:
             prog_ratio = done_cnt / 6.0
             st.progress(prog_ratio, text=f"🔥 오늘의 위탁판매 대표님 루틴 달성률: {int(prog_ratio * 100)}% ({done_cnt} / 6 완료)")
             if done_cnt == 6:
-                st.success("🎉 오늘 해야 할 핵심 운영·마케팅 루틴을 100% 완료하셨습니다!")
+                st.success("🎉 오늘 해야 할 핵심 운영·마케팅 루틴을 모두 완료하셨습니다!")
 
             st.markdown("---")
             st.markdown("#### 🗺️ [신규 오픈 ➔ 파워 등급] 내 스토어 성장 마일스톤 로드맵")
-            st.caption("현재 어디까지 달성하셨는지 체크해 보세요! 한 단계씩 클리어할 때마다 매출의 자릿수가 바뀝니다.")
+            st.caption("현재 어디까지 달성하셨는지 체크해 보세요! 한 단계씩 클리어하며 운영을 확장해 보세요.")
             m_step1 = st.checkbox("🌱 [Stage 1. 기반 세팅] 구글 시트 예시 데이터 리셋 & 내 실제 위탁 상품 5종 등록 완료", value=False)
-            m_step2 = st.checkbox("📝 [Stage 2. 첫 유입 & 마수걸이] 블로그·카페에 인포그래픽 홍보글 10개 발행 & 감격의 '첫 주문' 발주 성공!", value=False)
+            m_step2 = st.checkbox("📝 [Stage 2. 첫 유입 & 마수걸이] 블로그·카페에 인포그래픽 홍보글 10개 발행 & '첫 주문' 발주 성공!", value=False)
             m_step3 = st.checkbox("🌿 [Stage 3. 새싹 등급 & 객단가 상승] 주력 상품 30종 돌파 + 묶음세트/추가상품 세팅으로 월 순수익 30만 원 달성", value=False)
             m_step4 = st.checkbox("⚡ [Stage 4. 파워 등급 & 사입 전환] 월 100건 판매 돌파 + 베스트셀러 1종 '소량 사입' 전환으로 월 순수익 150만 원+ 달성", value=False)
 
@@ -712,7 +792,7 @@ try:
             gs_c1, gs_c2 = st.columns([1.1, 1.2], gap="large")
             with gs_c1:
                 gs_name = st.text_input("판독할 후보 상품명", value="겨울 캠핑용 접이식 불멍 화로대")
-                gs_margin = st.slider("1️⃣ 예상 개당 순마진액 (수수료 제외 순수익, 원)", 500, 20000, 6500, step=500)
+                gs_margin = st.slider("1️⃣ 예상 개당 순마진액 (배송비·수수료 제외 순수익, 원)", 500, 20000, 6500, step=500)
                 gs_blog_fit = st.selectbox(
                     "2️⃣ 블로그·카페 내돈내산/정보성 홍보 적합도",
                     [
@@ -738,7 +818,7 @@ try:
                     ],
                 )
                 gs_upsell = st.selectbox(
-                    "5️⃣ 1+1 묶음 판매 또는 추가상품 구성 가능 여부",
+                    "5️⃣ 2세트 묶음 판매 또는 추가상품 구성 가능 여부",
                     [
                         "가능 (2개 세트 구매나 전용 케이스/소모품 묶음 판매 최적) - 15점",
                         "단품 위주 (보통 1인당 1개만 구매하는 품목) - 8점",
@@ -757,7 +837,7 @@ try:
                 st.progress(total_gs_score / 100.0, text=f"종합 점수: {total_gs_score}점 / 100점")
 
                 if total_gs_score >= 78:
-                    st.success(f"🟢 **[즉시 소싱 GO! — {total_gs_score}점 / S급 황금 아이템]**\n\n- 수익성, 블로그 홍보 궁합, 경쟁 강도 모두 훌륭합니다! 지금 바로 등록하세요.")
+                    st.success(f"🟢 **[즉시 소싱 GO! — {total_gs_score}점 / S급 후보 아이템]**\n\n- 수익성, 블로그 홍보 궁합, 경쟁 강도 모두 양호한 편입니다. 인증·준수가·이미지 사용 허용 여부 확인 후 등록하세요.")
                 elif total_gs_score >= 55:
                     st.warning(f"🟡 **[조건부 테스트 소싱 — {total_gs_score}점 / A~B급 아이템]**\n\n- 유료 광고보다 **블로그/카페 무료 유입 전용**으로 가볍게 등록해 테스트해 보세요.")
                 else:
@@ -796,7 +876,7 @@ try:
                     else:
                         st.success(f"**{rule['risk_level']} | {rule['category']}** (감지 단어: `{', '.join(hits)}`)\n\n- **인증 안내:** `{rule['cert_name']}`\n- **소싱 체크리스트:**\n{rule['check_point']}")
             else:
-                st.info("🟢 특별 위험 키워드가 감지되지 않았습니다. 아래 5대 카테고리별 필수 인증 기준표를 참고해 안전하게 소싱하세요.")
+                st.info("🟢 특별 위험 키워드가 감지되지 않았습니다. 아래 5대 카테고리별 필수 인증 기준표를 참고해 안전하게 소싱하세요. (일반식품은 8번 탭의 식품고시 체크리스트 필수)")
 
             st.dataframe(
                 pd.DataFrame([{
@@ -808,6 +888,7 @@ try:
 
         with sub_s4:
             st.subheader("📦 위탁판매 효자 상품 ➡️ '소량 사입(도매꾹·1688)' 전환 시점 손익분기(ROI) 판독기")
+            st.caption(f"※ 수수료 {DEFAULT_FEE_RATE}% 기준 계산 (유입 경로·매출 등급에 따라 변동 가능, 직접 발송 시 택배비 별도 고려)")
             roi_c1, roi_c2, roi_c3 = st.columns(3)
             with roi_c1:
                 cur_sell_p = st.number_input("현재 스토어 판매가 (원)", value=21900, step=500)
@@ -819,7 +900,7 @@ try:
                 extra_pack_cost = st.number_input("직접 발송 시 개당 부자재·포장비 (원)", value=400, step=100)
                 est_monthly_sales = st.number_input("현재 월평균 판매 수량 (개)", value=25, step=5, min_value=1)
 
-            naver_f = int(round(cur_sell_p * 0.056))
+            naver_f = int(round(cur_sell_p * (DEFAULT_FEE_RATE / 100)))
             drop_unit_profit = cur_sell_p - cur_drop_cost - naver_f
             bulk_unit_profit = cur_sell_p - bulk_unit_cost - extra_pack_cost - naver_f
 
@@ -832,12 +913,13 @@ try:
             monthly_gain = monthly_bulk_total - monthly_drop_total
 
             r_col1, r_col2, r_col3 = st.columns(3)
-            r_col1.info(f"📊 **개당 순수익 비교**\n\n- 위탁 유지 시: 개당 **{drop_unit_profit:,}원**\n- 사입 전환 시: 개당 **{bulk_unit_profit:,}원** (**+{bulk_unit_profit - drop_unit_profit:,}원** 상승!)")
-            r_col2.warning(f"⚖️ **사입 투자금 & 원금 회수 손익분기점**\n\n- 초기 사입 투자금({bulk_moq}개): **{total_bulk_invest:,}원**\n- 딱 **{bep_units}개**만 팔면 투자 원금 100% 회수!")
-            r_col3.success(f"💰 **월 {est_monthly_sales}개 판매 시 추가 수익**\n\n- 위탁 월 순수익: {monthly_drop_total:,}원\n- 사입 월 순수익: **{monthly_bulk_total:,}원** (매월 **+{monthly_gain:,}원** 추가 수익!)")
+            r_col1.info(f"📊 **개당 순수익 비교 (배송비 제외 기준)**\n\n- 위탁 유지 시: 개당 **{drop_unit_profit:,}원**\n- 사입 전환 시: 개당 **{bulk_unit_profit:,}원** (**{bulk_unit_profit - drop_unit_profit:+,}원**)")
+            r_col2.warning(f"⚖️ **사입 투자금 & 원금 회수 손익분기점**\n\n- 초기 사입 투자금({bulk_moq}개): **{total_bulk_invest:,}원**\n- 약 **{bep_units}개** 판매 시 투자 원금 회수")
+            r_col3.success(f"💰 **월 {est_monthly_sales}개 판매 시 추가 수익**\n\n- 위탁 월 순수익: {monthly_drop_total:,}원\n- 사입 월 순수익: **{monthly_bulk_total:,}원** (매월 **{monthly_gain:+,}원**)")
 
         with sub_s5:
             st.subheader("🤝 동일 도매처(출고지) '합배송 꿀조합' 발굴 & 연쇄 구매(Cross-Selling) 마진 계산기")
+            st.caption(f"※ 무료배송 1회 부과 가정 · 수수료 {DEFAULT_FEE_RATE}% 기준 (무게·부피가 큰 상품은 장바구니에서 실제 합배송 여부 확인 필요)")
             vendor_groups = {}
             for idx, r in df.iterrows():
                 vn = str(r.get("도매처명", "기타")).strip() or "기타"
@@ -849,17 +931,17 @@ try:
                     p1, p2 = items[0], items[1]
                     w1, s1 = int(p1.get("도매원가_num", 0)), int(p1.get("판매가_num", 0))
                     w2, s2 = int(p2.get("도매원가_num", 0)), int(p2.get("판매가_num", 0))
-                    ship_saved = int(p1.get("배송비_num", 3000))
+                    ship_cost = int(p1.get("배송비_num", 3000))
                     comb_sales = s1 + s2 - 1000
-                    comb_fee = int(round(comb_sales * 0.056))
-                    comb_net = comb_sales - (w1 + w2) - comb_fee
+                    comb_fee = int(round(comb_sales * (DEFAULT_FEE_RATE / 100)))
+                    comb_net = comb_sales - (w1 + w2) - ship_cost - comb_fee
                     bundle_match_rows.append({
                         "동일 도매처명": vn,
-                        "등록 상품 수": f"{len(items)}종 (합배송 가능!)",
+                        "등록 상품 수": f"{len(items)}종 (합배송 후보)",
                         "추천 메인 상품 (A)": str(p1.get("상품명", "")),
                         "추천 연관 묶음상품 (B)": str(p2.get("상품명", "")),
-                        "합배송 절약 택배비": f"+{ship_saved:,}원 세이브!",
-                        "A+B 동시결제 시 순수익": f"{comb_net:,}원 (1,000원 할인 적용 후)",
+                        "합배송 절약 택배비(1회)": f"+{ship_cost:,}원 세이브(가정)",
+                        "A+B 동시결제 시 순수익": f"{comb_net:,}원 (1,000원 할인·배송비 {ship_cost:,}원 1회 차감)",
                     })
                 else:
                     p1 = items[0]
@@ -868,7 +950,7 @@ try:
                         "등록 상품 수": "1종 (단독 상품)",
                         "추천 메인 상품 (A)": str(p1.get("상품명", "")),
                         "추천 연관 묶음상품 (B)": "➕ 이 공급사에서 연관 상품을 1개 더 소싱해 묶어 파세요!",
-                        "합배송 절약 택배비": "추가 소싱 시 +3,000원 절약 가능",
+                        "합배송 절약 택배비(1회)": "추가 소싱 시 1회분 절약 가능",
                         "A+B 동시결제 시 순수익": "-",
                     })
 
@@ -889,6 +971,7 @@ try:
                 gosi_cat = st.selectbox(
                     "2️⃣ 스마트스토어 '상품정보제공고시' 품목군 선택",
                     [
+                        "🥫 가공식품 / 선물세트 / 오일·통조림 (런천미트·올리브유·아보카도오일 등)",
                         "⛺ 스포츠용품 / 캠핑용품 / 레저잡화",
                         "🛋️ 가구 / 인테리어 소품 / 수납용품",
                         "⚡ 소형가전 / 디지털 / 계절가전 (손난로·가습기·청소기)",
@@ -923,23 +1006,41 @@ try:
                     f"• A/S 책임자와 전화번호: {my_store_title} 공식 고객센터 / {my_cs_phone}"
                 )
 
-            gosi_template = (
-                f"[{gosi_cat} — 스마트스토어 상품정보제공고시 표준 입력값]\n"
-                f"• 품명 및 모델명: 상품상세참조\n"
-                f"• KC 인증정보 (법령에 의한 인증·허가 등을 받았음을 확인할 수 있는 경우): 상품상세참조 (인증 대상 품목은 상세페이지 내 인증번호 필히 확인)\n"
-                f"• 크기, 중량 / 색상 / 재질: 상품상세참조\n"
-                f"• 제품 구성 (구성품): 본품 (상세페이지 구성품 참조)\n"
-                f"• 동일모델의 출시년월: 상품상세참조 (최근 6개월 이내 상시제조)\n"
-                f"• 제조자(수입자): {import_company}\n"
-                f"• 제조국: 중국OEM (국내산일 경우 대한민국)\n"
-                f"• 상품별 세부 사양 및 취급시 주의사항: 상품상세참조\n"
-                f"• 품질보증기준: 관련 법 및 소비자분쟁해결기준에 따름\n"
-                f"• A/S 책임자와 전화번호: {my_store_title} 고객센터 ({my_cs_phone})"
-            )
+            if "🥫" in gosi_cat:
+                gosi_template = (
+                    f"[{gosi_cat} — 가공식품 상품정보제공고시 필수 입력 체크리스트]\n"
+                    f"※ 식품은 '상품상세참조'만 적으면 누락 위험이 있으니, 도매처 상세표를 보고 아래 항목을 직접 옮겨 적으세요.\n"
+                    f"• 제품명 / 식품의 유형: (도매처 표기 그대로 기입 — 예: 프레스햄 / 압착올리브유 / 아보카도유)\n"
+                    f"• 생산자 및 소재지(수입식품은 수입원 포함): {import_company}\n"
+                    f"• 제조연월일, 소비기한(유통기한) 또는 품질유지기한: (도매처 기준 — 예: 제조일로부터 2년 / 별도 표기)\n"
+                    f"• 포장단위별 내용물의 용량(중량), 수량: (예: 200g × 9캔 / 250ml × 3병)\n"
+                    f"• 원재료명 및 함량 (원산지 포함): (도매처 성분표 그대로 기입)\n"
+                    f"• 영양성분: (열량·나트륨·탄수화물·지방 등 도매처 표기 그대로 기입)\n"
+                    f"• 알레르기 유발물질: (돼지고기·닭고기·대두·밀 등 해당 시 필수 표기)\n"
+                    f"• 유전자변형식품 해당 여부 / 보관방법: (해당 여부 및 실온·직사광선 회피 등 기입)\n"
+                    f"• 소비자안전을 위한 주의사항: 부정·불량식품 신고는 국번없이 1399\n"
+                    f"• 소비자상담 관련 전화번호: {my_store_title} 고객센터 ({my_cs_phone})"
+                )
+            else:
+                gosi_template = (
+                    f"[{gosi_cat} — 스마트스토어 상품정보제공고시 표준 입력값]\n"
+                    f"• 품명 및 모델명: 상품상세참조\n"
+                    f"• KC 인증정보: 상품상세참조 (인증 대상 품목은 상세페이지 내 인증번호 필히 확인)\n"
+                    f"• 크기, 중량 / 색상 / 재질: 상품상세참조\n"
+                    f"• 제품 구성 (구성품): 본품 (상세페이지 구성품 참조)\n"
+                    f"• 동일모델의 출시년월: 상품상세참조 (최근 6개월 이내 상시제조)\n"
+                    f"• 제조자(수입자): {import_company}\n"
+                    f"• 제조국: 중국OEM (국내산일 경우 대한민국)\n"
+                    f"• 상품별 세부 사양 및 취급시 주의사항: 상품상세참조\n"
+                    f"• 품질보증기준: 관련 법 및 소비자분쟁해결기준에 따름\n"
+                    f"• A/S 책임자와 전화번호: {my_store_title} 고객센터 ({my_cs_phone})"
+                )
 
             with ch_c2:
                 render_copy_box("📋 1. 스마트스토어 상단 [주요정보·원산지·제조사] 표준 세트", cheat_text, "cheat_origin", "#1e3a8a", 195)
-                render_copy_box("📑 2. 스마트스토어 하단 [상품정보제공고시] 품목별 표준 입력값", gosi_template, "cheat_gosi", "#03c75a", 265)
+                render_copy_box("📑 2. 스마트스토어 하단 [상품정보제공고시] 품목별 표준 입력값", gosi_template, "cheat_gosi", "#03c75a", 300)
+                if "🥫" in gosi_cat:
+                    st.warning("⚠️ 일반식품 홍보 시 `혈관`, `콜레스테롤`, `다이어트`, `면역력` 등 건강기능식품 오인 표현을 쓰면 식품표시광고법 위반 소지가 있습니다. 맛·향·요리 활용·선물 구성 위주로 작성하세요.")
 
     # ==================================================================================
     # MENU 2: 🚨 품절·특가찬스·성적표·좀비진단
@@ -955,35 +1056,62 @@ try:
 
         with sub_m1:
             st.subheader("🔍 등록 상품 품절·단종 · 기습 가격인상 · 🔵도매가 인하(특가 찬스) 양방향 스캔")
+            scan_free_ship = st.checkbox(
+                f"무료배송 기준 순마진 계산 (시트의 배송비 차감 · 수수료 {DEFAULT_FEE_RATE}% 적용)",
+                value=True, key="scan_free_ship"
+            )
             if st.button("🚀 전체 상품 도매처 품절 & 가격 변동(인상/인하) 실시간 스캔 실행", type="primary", use_container_width=True):
                 results, dead_blog_posts = [], []
-                progress_bar = st.progress(0, text="도매처 링크 및 양방향 가격 변동을 점검하고 있습니다...")
+                progress_bar = st.progress(0, text="도매처 링크(메모 내 보조링크 포함) 및 가격 변동을 점검하고 있습니다...")
                 total_items = len(df)
 
                 for idx, row in df.iterrows():
                     p_name = str(row.get("상품명", f"상품 {idx+1}"))
                     w_name = str(row.get("도매처명", "-"))
-                    w_url = str(row.get("도매처링크", ""))
-                    s_url = str(row.get("스마트스토어링크", ""))
-                    b_url = str(row.get("블로그홍보링크", ""))
+                    w_url = "" if pd.isna(row.get("도매처링크")) else str(row.get("도매처링크", "")).strip()
+                    s_url = "" if pd.isna(row.get("스마트스토어링크")) else str(row.get("스마트스토어링크", "")).strip()
+                    b_url = "" if pd.isna(row.get("블로그홍보링크")) else str(row.get("블로그홍보링크", "")).strip()
                     w_price = int(row.get("도매원가_num", 0))
                     s_price = int(row.get("판매가_num", 0))
+                    ship_p = int(row.get("배송비_num", 0))
+                    memo_txt = str(row.get("메모_str", ""))
+                    min_p = extract_min_price_warning(memo_txt)
 
-                    est_fee = int(round(s_price * 0.056))
-                    unit_net = s_price - w_price - est_fee
+                    est_fee = int(round(s_price * (DEFAULT_FEE_RATE / 100)))
+                    eff_ship = ship_p if scan_free_ship else 0
+                    unit_net = s_price - w_price - eff_ship - est_fee
                     unit_margin_pct = (unit_net / s_price * 100) if s_price > 0 else 0.0
 
-                    status_badge, detail_msg = check_wholesale_status(w_url, w_price, s_price, 5.6)
+                    status_badge, detail_msg = check_wholesale_status(
+                        w_url, w_price, s_price, DEFAULT_FEE_RATE, ship_p, scan_free_ship
+                    )
+
+                    # 조합세트 등 메모 칸에 적힌 보조 도매처 링크도 함께 스캔
+                    extra_urls = extract_extra_urls(memo_txt, w_url)
+                    for ex_idx, ex_u in enumerate(extra_urls):
+                        ex_badge, ex_msg = check_wholesale_status(ex_u, 0, 0, DEFAULT_FEE_RATE, 0, False)
+                        detail_msg += f" | [보조링크{ex_idx+1}: {ex_badge} - {ex_msg}]"
+                        if "🔴" in ex_badge and "🔴" not in status_badge:
+                            status_badge = ex_badge
+                        elif "🟡" in ex_badge and "🟢" in status_badge:
+                            status_badge = "🟡 보조링크 수동확인"
+
                     results.append({
                         "No": idx + 1, "상태": status_badge, "상품명": p_name, "도매처": w_name,
                         "시트도매원가": f"{w_price:,}원", "스토어판매가": f"{s_price:,}원",
+                        "배송비": f"{ship_p:,}원",
+                        "준수가": f"{min_p:,}원" if min_p > 0 else "-",
                         "개당순마진": f"{unit_net:,}원 ({unit_margin_pct:.1f}%)",
-                        "점검 결과 상세": detail_msg, "도매처 링크": w_url, "내 스토어": s_url, "블로그/카페": b_url,
+                        "점검 결과 상세": detail_msg,
+                        "도매처 링크": w_url if w_url.startswith("http") else "",
+                        "내 스토어": s_url if s_url.startswith("http") else "",
+                        "블로그/카페": b_url if b_url.startswith("http") else "",
                     })
                     if "🔴" in status_badge or "🟠" in status_badge:
                         dead_blog_posts.append({
                             "위험 상태": status_badge, "문제가 발생한 상품명": p_name, "점검 내용": detail_msg,
-                            "수정해야 할 블로그/카페 게시글": b_url, "내 스마트스토어 링크": s_url,
+                            "수정해야 할 블로그/카페 게시글": b_url if b_url.startswith("http") else "",
+                            "내 스마트스토어 링크": s_url if s_url.startswith("http") else "",
                         })
                     progress_bar.progress((idx + 1) / total_items, text=f"[{idx+1}/{total_items}] {p_name} 점검 완료")
 
@@ -1017,10 +1145,10 @@ try:
             blog_audit_rows = []
             for idx, row in df.iterrows():
                 p_name = str(row.get("상품명", f"상품 {idx+1}"))
-                b_url = str(row.get("블로그홍보링크", "")).strip()
-                s_url = str(row.get("스마트스토어링크", "")).strip()
-                w_url = str(row.get("도매처링크", "")).strip()
-                post_status = "⚪ 홍보글 미등록" if not b_url or b_url in ("nan", "None", "https://blog.naver.com/", "https://cafe.naver.com/") else "🟢 홍보링크 연결됨"
+                b_url = "" if pd.isna(row.get("블로그홍보링크")) else str(row.get("블로그홍보링크", "")).strip()
+                s_url = "" if pd.isna(row.get("스마트스토어링크")) else str(row.get("스마트스토어링크", "")).strip()
+                w_url = "" if pd.isna(row.get("도매처링크")) else str(row.get("도매처링크", "")).strip()
+                post_status = "⚪ 홍보글 미등록" if not b_url or b_url in ("https://blog.naver.com/", "https://cafe.naver.com/") else "🟢 홍보링크 연결됨"
                 blog_audit_rows.append({
                     "No": idx + 1, "상품명": p_name, "홍보글 상태": post_status,
                     "블로그/카페 게시글 바로가기": b_url if b_url.startswith("http") else "",
@@ -1031,27 +1159,37 @@ try:
 
         with sub_m3:
             st.subheader("⚔️ 경쟁사(타 판매자) 최저가 비교 & 마진 방어 시뮬레이터")
+            st.caption(f"※ 수수료 {DEFAULT_FEE_RATE}% 기준 (유입 경로·매출 등급에 따라 변동 가능)")
             comp_sel = st.selectbox("비교할 내 스토어 상품 선택", product_list, key="comp_prod_sel")
             if comp_sel != "➕ [직접 수동 입력 / 신규 상품 작성]":
                 c_idx = int(comp_sel.split(" | ")[0])
                 c_row = df.iloc[c_idx]
-                my_w_p, my_s_p = int(c_row.get("도매원가_num", 15000)), int(c_row.get("판매가_num", 25000))
+                my_w_p = int(c_row.get("도매원가_num", 15000))
+                my_s_p = int(c_row.get("판매가_num", 25000))
+                my_ship_p = int(c_row.get("배송비_num", 0))
+                my_min_p = extract_min_price_warning(str(c_row.get("메모_str", "")))
             else:
-                my_w_p, my_s_p = 15000, 25000
+                my_w_p, my_s_p, my_ship_p, my_min_p = 15000, 25000, 3000, 0
+
+            if my_min_p > 0:
+                st.warning(f"⚠️ 이 상품의 판매준수가는 **{my_min_p:,}원**입니다. 가격 인하·쿠폰 적용 시 준수가 미만으로 내리지 마세요.")
 
             cc1, cc2, cc3 = st.columns(3)
             with cc1:
-                my_curr_price = st.number_input("내 스토어 현재 판매가 (원)", value=my_s_p, step=500)
-                my_curr_w = st.number_input("내 도매 공급원가 (원)", value=my_w_p, step=500)
+                my_curr_price = st.number_input("내 스토어 현재 판매가 (원)", value=my_s_p, step=500, min_value=0)
+                my_curr_w = st.number_input("내 도매 공급원가 (원)", value=my_w_p, step=500, min_value=0)
+                my_curr_ship = st.number_input("무료배송 시 차감 배송비 (원)", value=my_ship_p, step=100, min_value=0)
             with cc2:
-                comp_manual_price = st.number_input("경쟁사 현재 판매가 입력 (원)", value=my_s_p - 1000, step=500)
+                comp_manual_price = st.number_input("경쟁사 실결제가 입력 (배송비 포함 권장, 원)", value=max(my_s_p - 1000, 0), step=500, min_value=0)
                 comp_url_input = st.text_input("경쟁사 상품 URL (선택 - 스캔 테스트용)", placeholder="https://...")
             with cc3:
-                match_price = comp_manual_price - 100
-                fee_at_match = int(round(match_price * 0.056))
-                profit_at_match = match_price - my_curr_w - fee_at_match
+                match_price = max(comp_manual_price - 100, 0)
+                fee_at_match = int(round(match_price * (DEFAULT_FEE_RATE / 100)))
+                profit_at_match = match_price - my_curr_w - my_curr_ship - fee_at_match
                 margin_at_match = (profit_at_match / match_price * 100) if match_price > 0 else 0.0
-                if profit_at_match > 2000:
+                if my_min_p > 0 and match_price < my_min_p:
+                    st.error(f"🛑 **판매준수가 위반 위험!** 대응가({match_price:,}원)가 준수가({my_min_p:,}원)보다 낮습니다. 가격 대신 세트 구성·인포그래픽으로 승부하세요!")
+                elif profit_at_match > 2000:
                     st.success(f"💡 **최저가 방어 가능! ({match_price:,}원 세팅 시)**\n\n개당 **{profit_at_match:,}원 (마진 {margin_at_match:.1f}%)** 남음!")
                 else:
                     st.error(f"🚨 **출혈 경쟁 주의! ({match_price:,}원 세팅 시)**\n\n순수익 **{profit_at_match:,}원 ({margin_at_match:.1f}%)**. 가격 대신 인포그래픽/사은품으로 승부하세요!")
@@ -1062,15 +1200,17 @@ try:
 
         with sub_m4:
             st.subheader("🏆 도매처(공급사)별 수익 기여도 & 안정성 성적표")
+            st.caption(f"※ 무료배송(시트 배송비 차감) · 수수료 {DEFAULT_FEE_RATE}% 기준 계산")
             vendor_stats = {}
             for idx, row in df.iterrows():
                 v_name = str(row.get("도매처명", "기타")).strip() or "기타"
                 w_p = int(row.get("도매원가_num", 0))
                 s_p = int(row.get("판매가_num", 0))
+                ship_p = int(row.get("배송비_num", 0))
                 qty = int(row.get("누적판매수량_num", 0))
                 ad_c = int(row.get("광고및기타지출_num", 0))
-                fee = int(round(s_p * 0.056))
-                net_p = (s_p - w_p - fee) * qty - ad_c
+                fee = int(round(s_p * (DEFAULT_FEE_RATE / 100)))
+                net_p = (s_p - w_p - ship_p - fee) * qty - ad_c
                 rev = s_p * qty
 
                 if v_name not in vendor_stats:
@@ -1101,15 +1241,17 @@ try:
 
         with sub_m5:
             st.subheader("🧟 좀비 상품(판매 부진 · 광고비 적자) 자동 진단 & 리뉴얼 처방전")
+            st.caption(f"※ 무료배송(시트 배송비 차감) · 수수료 {DEFAULT_FEE_RATE}% 기준 계산")
             zombie_rows = []
             for idx, row in df.iterrows():
                 p_name = str(row.get("상품명", f"상품 {idx+1}"))
                 w_p = int(row.get("도매원가_num", 0))
                 s_p = int(row.get("판매가_num", 0))
+                ship_p = int(row.get("배송비_num", 0))
                 qty = int(row.get("누적판매수량_num", 0))
                 ad_c = int(row.get("광고및기타지출_num", 0))
-                fee = int(round(s_p * 0.056))
-                unit_m = s_p - w_p - fee
+                fee = int(round(s_p * (DEFAULT_FEE_RATE / 100)))
+                unit_m = s_p - w_p - ship_p - fee
                 net_p = (unit_m * qty) - ad_c
 
                 if net_p < 0:
@@ -1120,7 +1262,7 @@ try:
                     rx = "1) 기존 상품 삭제 후 '신상품 버프'를 받기 위해 사진 세탁 + 썸네일 배지 합성 + 새 상품명으로 재등록 권장"
                 elif unit_m < 3000:
                     z_status = "🟡 박리다매형 (객단가 상승 필요)"
-                    rx = "1) 5번 메뉴의 '묶음세트 스튜디오'를 활용해 본품+사은품 풀패키지로 객단가 2배 인상 권장"
+                    rx = "1) 5번 메뉴의 '묶음세트 스튜디오'를 활용해 본품+사은품 풀패키지로 객단가 인상 권장"
                 else:
                     z_status = "🟢 건강 효자 상품 (유지·확장)"
                     rx = "1) 품절 방어 최우선! 2) 1번 메뉴의 '소량 사입 전환 판독기'로 사입 전환 시 추가 수익 확인 권장"
@@ -1200,7 +1342,9 @@ try:
 
                 sheet_map = {
                     str(s_r.get("상품명", "")).strip(): (
-                        str(s_r.get("도매처명", "-")), str(s_r.get("도매처링크", "")), int(s_r.get("도매원가_num", 0))
+                        str(s_r.get("도매처명", "-")),
+                        "" if pd.isna(s_r.get("도매처링크")) else str(s_r.get("도매처링크", "")).strip(),
+                        int(s_r.get("도매원가_num", 0)),
                     ) for _, s_r in df.iterrows()
                 }
                 bl_tokens = [k.strip() for k in st.session_state["blacklist_keywords"].split(",") if k.strip()]
@@ -1243,7 +1387,7 @@ try:
                 if island_alert_cnt > 0:
                     st.warning(
                         f"🏝️ **[제주·도서산간 주문 {island_alert_cnt}건 감지됨!]** "
-                        "도매처 발주 시 추가 배송비(3,000~5,000원)가 청구되어 역마진이 날 수 있으니, 고객이 추가배송비를 결제했는지 반드시 확인하세요!"
+                        "도매처 발주 시 추가 배송비(통상 3,000~5,000원)가 청구되어 역마진이 날 수 있으니, 고객이 추가배송비를 결제했는지 반드시 확인하세요!"
                     )
 
                 df_conv = pd.DataFrame(converted_rows)
@@ -1265,9 +1409,9 @@ try:
 
             st.write(f"현재 시각은 **{curr_wday} {now_kst.strftime('%H시 %M분')}**입니다. 마감 시간이 빠른 공급사부터 순서대로 발주를 넣으세요.")
             if today.weekday() == 0:
-                st.error("🚨 **[월요일 오전 비상 경보!]** 주말 동안 쌓인 주문이 몰려 **품절과 출고 지연이 가장 많이 발생하는 요일**입니다! 오전 10시 전 발주를 권장합니다.")
+                st.error("🚨 **[월요일 오전 비상 경보!]** 주말 동안 쌓인 주문이 몰려 품절과 출고 지연이 잦은 요일입니다. 오전 10시 전 발주를 권장합니다.")
             elif today.weekday() == 4:
-                st.warning("⚡ **[금요일 오후 발주 주의!]** 오늘 오후 마감 시간을 놓치면 월요일에 출고되어 취소율이 급증합니다.")
+                st.warning("⚡ **[금요일 오후 발주 주의!]** 오늘 오후 마감 시간을 놓치면 다음 주 월요일로 출고가 밀려 취소율이 높아질 수 있습니다.")
 
             cutoff_schedule = [
                 {"우선순위": "1순위 (오전 마감)", "도매처 / 공급사 유형": "오너클랜 일부 빠른마감 공급사 / 식품·냉동 도매처", "권장 발주 마감": "오전 10:30 이전", "송장 나오는 시간": "오후 3:00 ~ 5:00", "현재 상태": "🟢 발주 가능" if curr_hour < 10 else "🔴 당일출고 마감 임박/종료"},
@@ -1312,6 +1456,7 @@ try:
 
         with sub_o_alt:
             st.subheader("🔄 도매처 품절 시 주문 취소 막는 '1:1 대체 상품(윗급/유사모델) 발송 유도' 계산기 & CS 생성기")
+            st.caption(f"※ 수수료 {DEFAULT_FEE_RATE}% 기준 (유입 경로·매출 등급에 따라 변동 가능, 무료배송 시 배송비 별도 고려)")
             alt_c1, alt_c2, alt_c3 = st.columns(3)
             with alt_c1:
                 alt_cust = st.text_input("고객명", value="김민수", key="alt_cust")
@@ -1322,15 +1467,15 @@ try:
                 alt_item_name = st.text_input("제안할 대체 상품/옵션명", value="프리미엄 비치우드 롤테이블 (월넛 브라운 / 상위호환 모델)")
                 alt_w_cost = st.number_input("대체 상품 도매처 발주 원가 (원)", value=18500, step=500)
             with alt_c3:
-                est_f = int(round(orig_sell_price * 0.056))
+                est_f = int(round(orig_sell_price * (DEFAULT_FEE_RATE / 100)))
                 orig_profit = orig_sell_price - orig_w_cost - est_f
                 alt_profit = orig_sell_price - alt_w_cost - est_f
                 diff_cost = alt_w_cost - orig_w_cost
 
                 if alt_profit >= 1000:
-                    st.success(f"✅ **대체 발송 강력 추천! (취소 페널티 방어)**\n\n- 기존 마진: {orig_profit:,}원 ➡️ **대체 발송 순수익: `{alt_profit:,}원`** (흑자 유지!)")
+                    st.success(f"✅ **대체 발송 추천! (취소 페널티 방어)**\n\n- 기존 마진(배송비 제외): {orig_profit:,}원 ➡️ **대체 발송 마진: `{alt_profit:,}원`** (차액 {diff_cost:+,}원)")
                 else:
-                    st.warning(f"⚠️ **대체 발송 시 순수익: `{alt_profit:,}원`**\n\n- 등급 심사 기간이라 취소 페널티를 무조건 피해야 할 때만 진행하세요.")
+                    st.warning(f"⚠️ **대체 발송 시 마진(배송비 제외): `{alt_profit:,}원`**\n\n- 등급 심사 기간이라 취소 페널티를 피해야 할 때만 신중히 진행하세요.")
 
             alt_cs_msg = (
                 f"안녕하세요, {alt_cust} 고객님! 주문해주신 [{orig_item_name}] 출고 전 최종 검수 과정에서 마지막 재고에 미세한 마감이 아쉬운 부분이 발견되어 연락드렸습니다.\n\n"
@@ -1340,7 +1485,7 @@ try:
                 f"2) 주문 취소 및 100% 즉시 환불\n\n"
                 f"편하신 번호(1번 또는 2번)로 답장 남겨주시면 고객님 뜻에 맞춰 가장 빠르게 처리해 드리겠습니다. 감사합니다!"
             )
-            render_copy_box("💌 고객 수락률 80%! '무료 업그레이드 대체 발송 제안' 톡톡/문자 원클릭 복사", alt_cs_msg, "alt_cs_box", "#2563eb", 230)
+            render_copy_box("💌 고객 수락률 높은 '무료 업그레이드 대체 발송 제안' 톡톡/문자 원클릭 복사", alt_cs_msg, "alt_cs_box", "#2563eb", 230)
 
         with sub_o_ret:
             st.subheader("🧮 반품·교환 발생 시 '도매처 vs 내 스토어' 택배비 손익 정산기")
@@ -1356,7 +1501,7 @@ try:
 
             if "상품불량" in ret_reason:
                 charge_to_customer, pay_to_wholesale, my_net_loss = 0, 0, 0
-                guide_msg = "🟢 **[판매자/도매처 귀책]** 고객 청구액 **0원**. 도매처에 불량 사진을 전달하여 **도매처 100% 부담 무료 반품/교환**으로 처리하세요 (내 손실 0원)."
+                guide_msg = "🟢 **[판매자/도매처 귀책]** 고객 청구액 **0원**. 도매처에 불량 사진을 전달하여 **도매처 부담 무료 반품/교환**으로 협의·처리하세요."
             else:
                 charge_to_customer = w_init_ship + w_ret_ship
                 pay_to_wholesale = w_init_ship + w_ret_ship
@@ -1519,6 +1664,12 @@ try:
             "🔗 7. UTM 추적링크 & 골든타임 발행 스케줄러",
         ])
 
+        def safe_url_val(val, fallback="https://smartstore.naver.com/"):
+            if val is None or pd.isna(val):
+                return fallback
+            s = str(val).strip()
+            return s if s.startswith("http") else fallback
+
         with sub_mk1:
             st.subheader("🎨 5종 블로그·카페 인포그래픽 스튜디오 (클립보드 복사 & PNG 사진 저장)")
             top_sel1, top_sel2 = st.columns([1.2, 1.2])
@@ -1543,7 +1694,7 @@ try:
                 row = None
 
             default_p_name = str(row.get("상품명", "캠핑용 초경량 감성 우드 롤테이블")) if row is not None else "캠핑용 초경량 감성 우드 롤테이블"
-            default_s_url = str(row.get("스마트스토어링크", "https://smartstore.naver.com/")) if row is not None else "https://smartstore.naver.com/"
+            default_s_url = safe_url_val(row.get("스마트스토어링크")) if row is not None else "https://smartstore.naver.com/"
             default_s_price = int(row.get("판매가_num", 28900)) if row is not None else 28900
 
             st.markdown("---")
@@ -1809,20 +1960,20 @@ try:
                 st.markdown("##### 🥇 BEST 1 상품 설정")
                 b1_name = st.text_input("상품 1 이름", value=str(r0.get("상품명", "충전식 손난로 보조배터리")))
                 b1_price = st.number_input("상품 1 판매가", value=int(r0.get("판매가_num", 17900)), step=500)
-                b1_desc = st.text_input("상품 1 한줄 매력", value="출퇴근길 주머니 속 온기! 보조배터리 겸용 가성비 1위")
-                b1_url = st.text_input("상품 1 스토어 링크", value=str(r0.get("스마트스토어링크", "https://smartstore.naver.com/")))
+                b1_desc = st.text_input("상품 1 한줄 매력", value="출퇴근길 주머니 속 온기! 보조배터리 겸용 가성비 추천")
+                b1_url = st.text_input("상품 1 스토어 링크", value=safe_url_val(r0.get("스마트스토어링크")))
 
                 st.markdown("##### 🥈 BEST 2 상품 설정")
                 b2_name = st.text_input("상품 2 이름", value=str(r1.get("상품명", "크리스마스 미니 트리 LED 풀세트")))
                 b2_price = st.number_input("상품 2 판매가", value=int(r1.get("판매가_num", 26900)), step=500)
-                b2_desc = st.text_input("상품 2 한줄 매력", value="전구+오너먼트 풀구성! 거실 분위기 1분 만에 변신")
-                b2_url = st.text_input("상품 2 스토어 링크", value=str(r1.get("스마트스토어링크", "https://smartstore.naver.com/")))
+                b2_desc = st.text_input("상품 2 한줄 매력", value="전구+오너먼트 풀구성! 거실 분위기 간편 변신")
+                b2_url = st.text_input("상품 2 스토어 링크", value=safe_url_val(r1.get("스마트스토어링크")))
 
                 st.markdown("##### 🥉 BEST 3 상품 설정")
                 b3_name = st.text_input("상품 3 이름", value=str(r2.get("상품명", "겨울 방한 가습기 대용량 무드등")))
                 b3_price = st.number_input("상품 3 판매가", value=int(r2.get("판매가_num", 22500)), step=500)
                 b3_desc = st.text_input("상품 3 한줄 매력", value="건조한 침실 필수템! 은은한 무드등+초음파 풍부한 가습")
-                b3_url = st.text_input("상품 3 스토어 링크", value=str(r2.get("스마트스토어링크", "https://smartstore.naver.com/")))
+                b3_url = st.text_input("상품 3 스토어 링크", value=safe_url_val(r2.get("스마트스토어링크")))
 
             top3_card_html = f"""
 <table width="100%" style="max-width:640px;margin:0 auto;border-collapse:collapse;font-family:'Malgun Gothic',sans-serif;border:3px solid #1e293b;background:#ffffff;border-radius:12px;overflow:hidden;">
@@ -1961,6 +2112,10 @@ try:
                     th_color = "#03c75a"
                     th_border_px = 4
 
+            th_bottom_js = th_bottom_bar.replace("\\", "\\\\").replace("`", "\\`")
+            th_left_js = th_top_left.replace("\\", "\\\\").replace("`", "\\`")
+            th_right_js = th_top_right.replace("\\", "\\\\").replace("`", "\\`").replace("\n", "\\n")
+
             with th_c2:
                 thumb_html = f"""
                 <!DOCTYPE html><html><head><meta charset="utf-8">
@@ -1998,7 +2153,7 @@ try:
                             ctx.font = '24px Malgun Gothic';
                             ctx.fillText('(EXIF 메타데이터 완전 삭제 + 해시값 세탁 자동 적용)', 500, 515);
                         }}
-                        const btm = `{th_bottom_bar}`;
+                        const btm = `{th_bottom_js}`;
                         if (btm.trim() !== '') {{
                             ctx.fillStyle = 'rgba(17,24,39,0.88)'; ctx.fillRect(0, 870, 1000, 130);
                             ctx.fillStyle = '#facc15'; ctx.font = '900 44px Malgun Gothic'; ctx.textAlign = 'center'; ctx.fillText(btm, 500, 950);
@@ -2006,12 +2161,12 @@ try:
                         if ({th_border_px} > 0) {{
                             ctx.strokeStyle = '{th_color}'; ctx.lineWidth = {th_border_px} * 2; ctx.strokeRect(0, 0, 1000, 1000);
                         }}
-                        const tl = `{th_top_left}`;
+                        const tl = `{th_left_js}`;
                         if (tl.trim() !== '') {{
                             ctx.fillStyle = '{th_color}'; ctx.beginPath(); ctx.roundRect(45, 45, 340, 95, 18); ctx.fill();
                             ctx.fillStyle = '#fff'; ctx.font = '900 42px Malgun Gothic'; ctx.textAlign = 'center'; ctx.fillText(tl, 215, 108);
                         }}
-                        const tr = `{th_top_right.replace(chr(10), "\\n")}`;
+                        const tr = `{th_right_js}`;
                         if (tr.trim() !== '') {{
                             ctx.fillStyle = '#e11d48'; ctx.beginPath(); ctx.arc(870, 130, 90, 0, Math.PI*2); ctx.fill();
                             ctx.lineWidth = 6; ctx.strokeStyle = '#fff'; ctx.stroke();
@@ -2100,7 +2255,7 @@ try:
                     hol_title = st.text_input("🗓️ 연휴/휴무 명칭", value="징검다리 연휴 및 공휴일 택배 배송 안내")
                     hol_deadline = st.text_input("🛑 연휴 전 정상 출고 마감일시", value="12월 24일(목) 오후 2시 결제 완료 건까지 당일 정상 출고")
                     hol_period = st.text_input("⏸️ 택배사 집하 중단 기간", value="12월 25일(금) ~ 12월 27일(일)")
-                    hol_resume = st.text_input("🚀 정상 순차 발송 재개일", value="12월 28일(월)부터 결제순으로 100% 총알 순차 출고")
+                    hol_resume = st.text_input("🚀 정상 순차 발송 재개일", value="12월 28일(월)부터 결제순으로 순차 출고")
 
                 with bn_c2:
                     holiday_banner_html = f"""
@@ -2201,15 +2356,23 @@ try:
                 s_row = df.iloc[s_idx]
                 raw_default_name = str(s_row.get("상품명", ""))
                 raw_default_price = int(s_row.get("판매가_num", 28900))
-                raw_default_url = str(s_row.get("스마트스토어링크", "https://smartstore.naver.com/"))
+                raw_default_url = safe_url_val(s_row.get("스마트스토어링크"))
+                raw_default_memo = str(s_row.get("메모_str", ""))
             else:
                 raw_default_name = "[당일발송/특가] ★캠핑용★ 초경량 감성 우드 롤테이블 / 접이식 캠핑테이블"
                 raw_default_price = 28900
                 raw_default_url = "https://smartstore.naver.com/"
+                raw_default_memo = ""
+
+            seo_min_p = extract_min_price_warning(raw_default_memo)
+            if seo_min_p > 0:
+                st.warning(f"⚠️ **판매준수가 주의:** 이 상품의 준수가는 **{seo_min_p:,}원**입니다. 원고나 쿠폰 안내에 준수가 미만 가격을 적지 마세요.")
+            if any(fk in raw_default_name for fk in ["오일", "올리브", "아보", "런천미트", "통조림", "햄", "식품", "과일", "홍삼"]):
+                st.warning("🥫 **식품류 홍보 주의:** 일반식품 글에 `혈관`, `콜레스테롤`, `다이어트`, `면역력` 같은 기능성 표현을 쓰지 마시고, 맛·향·요리 활용·선물 구성 위주로 작성하세요. 또한 브랜드 이미지 사용 허가 여부를 꼭 확인하세요.")
 
             sc1, sc2 = st.columns([1.05, 1.35], gap="large")
             with sc1:
-                raw_wholesale_title = st.text_input("도매처 원본 상품명 (지재권·금지어 자동 스캔 대상)", value=raw_default_name)
+                raw_wholesale_title = st.text_input("도매처 원본 상품명 (지재권·식품 금지어 자동 스캔 대상)", value=raw_default_name)
                 target_main_kw = st.text_input("핵심 타겟 키워드 (쉼표 구분)", value="감성캠핑용품, 접이식우드테이블, 피크닉테이블")
                 target_sub_kw = st.text_input("용도 / 타겟층 수식어 (검색 태그 자동 반영)", value="차박캠핑, 캠핑초보장비, 베란다홈캠핑, 집들이선물추천, 감성피크닉")
                 spec_kw = st.text_input("핵심 스펙 / 특징 단어", value="초경량, 원목테이블, 파우치증정")
@@ -2221,9 +2384,9 @@ try:
                 combined_check_text = f"{raw_wholesale_title} {target_main_kw} {target_sub_kw} {spec_kw}"
                 found_risks = [f"- ❌ **`{bw}`** ({rs}) ➡️ 권장 대체어: **`{alt}`**" for bw, (rs, alt) in LEGAL_RISK_DICT.items() if bw in combined_check_text]
                 if found_risks:
-                    st.error("🚨 **[지재권·법적 금지어 경보]** 내용증명 또는 스토어 페널티 위험 단어가 감지되었습니다!\n\n" + "\n".join(found_risks))
+                    st.error("🚨 **[지재권·법적 금지어 경보]** 상표권 침해 또는 식품·의료광고 위반 위험 단어가 감지되었습니다!\n\n" + "\n".join(found_risks))
                 else:
-                    st.success("🛡️ **[지재권·법적 금지어 통과]** 상표권 침해 및 의료기기법/식약처 위반 금지어가 감지되지 않았습니다.")
+                    st.success("🛡️ **[지재권·법적 금지어 통과]** 사전 등록된 상표권 침해 및 식품표시광고법·의료기기법 금지어가 감지되지 않았습니다.")
 
             cleaned_base = re.sub(r"\[.*?\]|\(.*?\)|★|☆|♥|♡|/|_|!|\+|~|-", " ", raw_wholesale_title)
             for bw in list(LEGAL_RISK_DICT.keys()) + ["당일발송", "무료배송", "특가", "할인", "세일", "최저가", "인기", "추천", "주문폭주", "정품"]:
@@ -2277,7 +2440,7 @@ try:
             hashtag_str = " ".join(hashtags[:15])
 
             if "①" in post_tone:
-                blog_draft = f"[추천 타이틀] {m1_k} 고민 끝! {clean_core_name} 실사용 솔직 정리 ✨\n\n안녕하세요! 요즘 {s1_k} 준비하면서 정말 많은 제품을 비교해 봤는데요. 저가형은 내구성이 아쉽고 유명 브랜드는 가격이 부담스럽더라고요. 그러다 결국 정착하게 된 가성비 끝판왕 '{clean_core_name}'을 소개해 드립니다!\n\n📌 [직접 써보고 느낀 핵심 장점 3가지]\n1️⃣ {sp1_k} 사양이라 실제로 받아보니 마감 퀄리티가 기대 이상으로 탄탄합니다.\n2️⃣ 초보자도 설명서 없이 1분이면 바로 세팅할 수 있을 만큼 간편해요 ({sp2_k}).\n3️⃣ {s1_k}뿐만 아니라 {s2_k} 용도로 활용하기에도 디자인이 정말 깔끔합니다.\n\n👉 공식 스마트스토어({raw_default_price:,}원 특가): {raw_default_url}\n\n{hashtag_str}"
+                blog_draft = f"[추천 타이틀] {m1_k} 고민 끝! {clean_core_name} 실사용 솔직 정리 ✨\n\n안녕하세요! 요즘 {s1_k} 준비하면서 정말 많은 제품을 비교해 봤는데요. 저가형은 내구성이 아쉽고 유명 브랜드는 가격이 부담스럽더라고요. 그러다 결국 정착하게 된 가성비 아이템 '{clean_core_name}'을 소개해 드립니다!\n\n📌 [직접 써보고 느낀 핵심 장점 3가지]\n1️⃣ {sp1_k} 사양이라 실제로 받아보니 마감 퀄리티가 기대 이상으로 탄탄합니다.\n2️⃣ 초보자도 설명서 없이 1분이면 바로 세팅할 수 있을 만큼 간편해요 ({sp2_k}).\n3️⃣ {s1_k}뿐만 아니라 {s2_k} 용도로 활용하기에도 디자인이 정말 깔끔합니다.\n\n👉 공식 스마트스토어({raw_default_price:,}원 특가): {raw_default_url}\n\n{hashtag_str}"
             elif "②" in post_tone:
                 blog_draft = f"[추천 타이틀] {m1_k} 실패 없이 고르는 법! ({clean_core_name} 비교 분석) 📊\n\n🔍 [구매 전 반드시 확인해야 할 3대 기준]\n✔️ 체크 1. 소재와 내구성: 잠깐 쓰고 버릴 제품이 아니라면 '{sp1_k}' 여부를 꼭 확인하세요.\n✔️ 체크 2. 휴대성과 구성품: '{sp2_k}' 등 필수 구성이 기본 포함되어 있는지 따져봐야 추가 지출이 없습니다.\n✔️ 체크 3. 빠른 국내 발송 & AS: 불량 시 즉시 교환되는 곳인지가 핵심입니다.\n\n👉 공식 판매처 상세페이지 바로가기: {raw_default_url}\n\n{hashtag_str}"
             else:
@@ -2293,7 +2456,7 @@ try:
                 render_copy_box("📝 3. 블로그·카페 맞춤형 포스팅 원고 & 해시태그 15개", blog_draft, "blog_draft", "#03c75a", 280)
 
             st.markdown("---")
-            st.markdown("#### 📑 [블로그 체류시간 2배 상승] 포스팅 상단 삽입용 '매거진 목차 & 3줄 요약 박스' 복사기")
+            st.markdown("#### 📑 [블로그 체류시간 상승] 포스팅 상단 삽입용 '매거진 목차 & 3줄 요약 박스' 복사기")
             toc_html_box = f"""
             <!DOCTYPE html><html><head><meta charset="utf-8"></head>
             <body style="margin:0;font-family:'Malgun Gothic',sans-serif;">
@@ -2330,18 +2493,21 @@ try:
             components.html(toc_html_box, height=210, scrolling=False)
 
             st.markdown("---")
-            st.markdown("#### 🚦 [블로그 검색 누락 방지] 원고 글자수 · 키워드 반복 밀도 · 스팸 금칙어 신호등 검사기")
+            st.markdown("#### 🚦 [블로그 검색 누락 방지] 원고 글자수 · 키워드 반복 밀도 · 스팸·법적 금칙어 신호등 검사기")
             chk_draft_input = st.text_area("점검할 블로그 본문 원고 입력", value=blog_draft, height=130)
             char_no_space = len(re.sub(r"\s+", "", chk_draft_input))
             kw_repeat_cnt = chk_draft_input.count(m1_k) if m1_k else 0
             detected_spam = [sw for sw in BLOG_SPAM_WORDS if sw in chk_draft_input.replace(" ", "")]
+            draft_legal_hits = [f"`{bw}`({rs} → `{alt}`)" for bw, (rs, alt) in LEGAL_RISK_DICT.items() if bw in chk_draft_input]
+            if draft_legal_hits:
+                st.error("🚨 **블로그 본문 내 법적 금지어(식품표시광고법·상표권 등) 감지:** " + ", ".join(draft_legal_hits))
 
             d_c1, d_c2, d_c3 = st.columns(3)
             with d_c1:
                 if 800 <= char_no_space <= 2200:
-                    st.success(f"🟢 **공백 제외 글자수: {char_no_space:,}자 (최적!)**")
+                    st.success(f"🟢 **공백 제외 글자수: {char_no_space:,}자 (적정 범위)**")
                 else:
-                    st.info(f"🟡 **공백 제외 글자수: {char_no_space:,}자** (800~1,500자 권장)")
+                    st.info(f"🟡 **공백 제외 글자수: {char_no_space:,}자** (보통 800~1,500자 권장)")
             with d_c2:
                 if 2 <= kw_repeat_cnt <= 8:
                     st.success(f"🟢 **핵심키워드(`{m1_k}`) 반복: {kw_repeat_cnt}회 (안전)**")
@@ -2374,35 +2540,35 @@ try:
                 st.info("💡 위 추적 URL을 복사해 [인포그래픽 제작] 탭의 구매 링크 칸에 넣으면 어떤 블로그 글에서 결제가 일어났는지 스마트스토어 통계에 기록됩니다!")
 
             st.markdown("---")
-            st.markdown("#### ⏰ [구매 전환율 2배 상승] 상품 타겟별 블로그·카페 골든타임 예약 발행 스케줄러")
-            st.caption("같은 홍보글이라도 내 상품을 살 고객들이 스마트폰을 보는 시간에 맞춰 예약 발행해야 초기 클릭률과 결제가 폭발합니다.")
+            st.markdown("#### ⏰ [구매 전환율 개선] 상품 타겟별 블로그·카페 골든타임 예약 발행 스케줄러")
+            st.caption("일반적인 소비자 활동 시간대 기준이며, 실제 유입 통계가 쌓이면 스마트스토어·블로그 통계에 맞춰 조정하세요.")
 
             golden_schedule_df = pd.DataFrame([
                 {
                     "상품 타겟 카테고리": "⛺ 캠핑·차박·나들이·취미·차량용품",
-                    "최고 효율 요일": "화요일 ~ 목요일 (주말 출발 전 배송받기 위해 주문 집중)",
-                    "골든타임 발행 시간 1": "오전 07:30 ~ 08:30 (직장인 출근길 검색 피크)",
-                    "골든타임 발행 시간 2": "밤 21:00 ~ 22:30 (퇴근 후 주말 장비 쇼핑 피크)",
-                    "피해야 할 시간": "금요일 저녁 ~ 토요일 오후 (이미 캠핑장 출발해 결제율 저조)",
+                    "효율 좋은 요일": "화요일 ~ 목요일 (주말 출발 전 배송 고려)",
+                    "골든타임 발행 시간 1": "오전 07:30 ~ 08:30 (직장인 출근길 검색)",
+                    "골든타임 발행 시간 2": "밤 21:00 ~ 22:30 (퇴근 후 주말 장비 검색)",
+                    "피해야 할 시간": "금요일 저녁 ~ 토요일 오후",
                 },
                 {
                     "상품 타겟 카테고리": "🏠 주방·살림·수납·청소·유아용품 (주부/육아맘 타겟)",
-                    "최고 효율 요일": "월요일 ~ 목요일 오전 & 일요일 밤",
-                    "골든타임 발행 시간 1": "오전 09:30 ~ 11:30 (아이 등원 후 살림/카페 탐색 시간)",
-                    "골든타임 발행 시간 2": "밤 22:00 ~ 23:30 (육아 퇴근 후 모바일 쇼핑 골든타임)",
-                    "피해야 할 시간": "평일 16:00 ~ 20:00 (하원 및 저녁 식사 준비로 가장 바쁜 시간)",
+                    "효율 좋은 요일": "월요일 ~ 목요일 오전 & 일요일 밤",
+                    "골든타임 발행 시간 1": "오전 09:30 ~ 11:30 (오전 살림/카페 탐색)",
+                    "골든타임 발행 시간 2": "밤 22:00 ~ 23:30 (야간 모바일 쇼핑)",
+                    "피해야 할 시간": "평일 16:00 ~ 20:00 (하원·저녁 준비 시간)",
                 },
                 {
                     "상품 타겟 카테고리": "🎁 기념일·시즌 선물·자취생 원룸 소형가전 (2030 타겟)",
-                    "최고 효율 요일": "일요일 저녁 ~ 수요일",
-                    "골든타임 발행 시간 1": "낮 12:00 ~ 13:10 (점심시간 모바일 쇼핑)",
-                    "골든타임 발행 시간 2": "밤 21:30 ~ 00:30 (침대에서 스마트폰 보는 시간)",
+                    "효율 좋은 요일": "일요일 저녁 ~ 수요일",
+                    "골든타임 발행 시간 1": "낮 12:00 ~ 13:10 (점심시간 모바일 검색)",
+                    "골든타임 발행 시간 2": "밤 21:30 ~ 00:30 (야간 모바일 쇼핑)",
                     "피해야 할 시간": "금요일·토요일 밤 (외출/모임 시간대)",
                 },
             ])
             st.dataframe(golden_schedule_df, use_container_width=True, hide_index=True)
             # ==================================================================================
-    # MENU 5: 💰 장부·묶음세트스튜디오·세무체크 (+[신규] 나만의 묶음세트 기획 & 자동 생성 스튜디오)
+    # MENU 5: 💰 장부·묶음세트스튜디오·세무체크
     # ==================================================================================
     elif main_menu == "💰 5. 장부·묶음세트스튜디오·세무체크":
         sub_f1, sub_f2, sub_f_tier, sub_f_bundle, sub_f3, sub_f4, sub_f5 = st.tabs([
@@ -2417,48 +2583,75 @@ try:
 
         col_ym, col_fee_opt, col_extra_exp = st.columns(3)
         with col_ym:
-            settlement_ym = st.text_input("🗓️ 정산 기준 연월 (예: 2026-11)", value=today.strftime("%Y-%m"))
+            settlement_ym = st.text_input("🗓️ 정산 기준 연월 (예: 2026-12)", value=today.strftime("%Y-%m"))
         with col_fee_opt:
-            ledger_fee_rate = st.number_input("📉 정산 기준 네이버 수수료율 (%)", value=5.6, step=0.1, key="ledger_fee")
+            ledger_fee_rate = st.number_input(
+                "📉 정산 기준 네이버 수수료율 (%)",
+                value=float(DEFAULT_FEE_RATE),
+                step=0.05,
+                format="%.2f",
+                key="ledger_fee",
+            )
         with col_extra_exp:
             extra_fixed_cost = st.number_input("🧾 이번 달 추가 고정 지출 (택배박스/프로그램비 등, 원)", value=0, step=5000)
 
+        ledger_free_ship = st.checkbox(
+            "무료배송 기준 정산 (순마진 계산 시 시트의 배송비 차감)",
+            value=True,
+            key="ledger_free_ship",
+        )
+
         ledger_rows = []
-        total_rev, total_wholesale_cost, total_naver_fee, total_ad_cost, total_qty_sold = 0, 0, 0, 0, 0
+        total_rev, total_wholesale_cost, total_ship_cost, total_naver_fee, total_ad_cost, total_qty_sold = 0, 0, 0, 0, 0, 0
 
         for idx, row in df.iterrows():
             p_name = str(row.get("상품명", f"상품 {idx+1}"))
             w_name = str(row.get("도매처명", "-"))
             w_p = int(row.get("도매원가_num", 0))
             s_p = int(row.get("판매가_num", 0))
+            raw_ship_p = int(row.get("배송비_num", 0))
             qty = int(row.get("누적판매수량_num", 0))
             ad_c = int(row.get("광고및기타지출_num", 0))
+            min_p = extract_min_price_warning(str(row.get("메모_str", "")))
 
+            unit_ship = raw_ship_p if ledger_free_ship else 0
             unit_fee = int(round(s_p * (ledger_fee_rate / 100)))
-            unit_margin = s_p - w_p - unit_fee
+            unit_margin = s_p - w_p - unit_ship - unit_fee
 
             item_rev = s_p * qty
             item_w_cost = w_p * qty
+            item_ship_cost = unit_ship * qty
             item_fee_cost = unit_fee * qty
-            item_total_exp = item_w_cost + item_fee_cost + ad_c
+            item_total_exp = item_w_cost + item_ship_cost + item_fee_cost + ad_c
             item_net_profit = item_rev - item_total_exp
             item_roi = (item_net_profit / item_rev * 100) if item_rev > 0 else 0.0
 
             total_rev += item_rev
             total_wholesale_cost += item_w_cost
+            total_ship_cost += item_ship_cost
             total_naver_fee += item_fee_cost
             total_ad_cost += ad_c
             total_qty_sold += qty
 
             ledger_rows.append({
-                "상품명": p_name, "도매처": w_name, "판매단가": f"{s_p:,}원", "개당순마진": f"{unit_margin:,}원",
-                "판매수량": f"{qty:,}개", "총매출액 (수익)": f"{item_rev:,}원", "도매원가 합계": f"{item_w_cost:,}원",
-                "수수료 합계": f"{item_fee_cost:,}원", "광고/기타지출": f"{ad_c:,}원",
-                "최종 순수익": item_net_profit, "순수익(표시)": f"{item_net_profit:,}원", "실마진율": f"{item_roi:.1f}%",
+                "상품명": p_name,
+                "도매처": w_name,
+                "판매단가": f"{s_p:,}원",
+                "개당순마진": f"{unit_margin:,}원",
+                "준수가": f"{min_p:,}원" if min_p > 0 else "-",
+                "판매수량": f"{qty:,}개",
+                "총매출액 (수익)": f"{item_rev:,}원",
+                "도매원가 합계": f"{item_w_cost:,}원",
+                "배송비 합계": f"{item_ship_cost:,}원",
+                "수수료 합계": f"{item_fee_cost:,}원",
+                "광고/기타지출": f"{ad_c:,}원",
+                "최종 순수익": item_net_profit,
+                "순수익(표시)": f"{item_net_profit:,}원",
+                "실마진율": f"{item_roi:.1f}%",
             })
 
         total_ad_and_extra = total_ad_cost + extra_fixed_cost
-        total_expense = total_wholesale_cost + total_naver_fee + total_ad_and_extra
+        total_expense = total_wholesale_cost + total_ship_cost + total_naver_fee + total_ad_and_extra
         final_net_profit = total_rev - total_expense
         overall_margin_rate = (final_net_profit / total_rev * 100) if total_rev > 0 else 0.0
         df_ledger = pd.DataFrame(ledger_rows)
@@ -2466,22 +2659,34 @@ try:
         with sub_f1:
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("📈 총 매출액 (Gross 수익)", f"{total_rev:,}원")
-            k2.metric("💸 총 지출 합계 (원가+수수료+광고)", f"{total_expense:,}원", f"-도매원가 {total_wholesale_cost:,}원", delta_color="inverse")
+            k2.metric(
+                "💸 총 지출 합계 (원가+배송+수수료+광고)",
+                f"{total_expense:,}원",
+                f"-원가 {total_wholesale_cost:,} / 배송 {total_ship_cost:,}원",
+                delta_color="inverse",
+            )
             k3.metric("💎 최종 순수익 (Net Profit)", f"{final_net_profit:,}원", f"마진율 {overall_margin_rate:.1f}%")
             k4.metric("📢 마케팅·기타 총지출", f"{total_ad_and_extra:,}원", f"네이버수수료 {total_naver_fee:,}원 별도", delta_color="off")
 
+            st.caption(f"※ 기준 수수료율 {ledger_fee_rate:.2f}% 가정 (실제 수수료는 매출 등급·유입 경로에 따라 달라질 수 있습니다).")
             st.markdown("---")
             col_l_table, col_l_chart = st.columns([1.35, 1.15], gap="large")
             with col_l_table:
                 st.markdown(f"#### 📋 [{settlement_ym}] 상품별 수익·지출 상세 명세서")
-                display_cols = ["상품명", "도매처", "판매수량", "총매출액 (수익)", "도매원가 합계", "수수료 합계", "광고/기타지출", "순수익(표시)", "실마진율"]
+                display_cols = [
+                    "상품명", "도매처", "판매단가", "개당순마진", "준수가",
+                    "판매수량", "총매출액 (수익)", "도매원가 합계", "배송비 합계",
+                    "수수료 합계", "광고/기타지출", "순수익(표시)", "실마진율",
+                ]
                 st.dataframe(df_ledger[display_cols], use_container_width=True, hide_index=True)
 
                 csv_backup_bytes = df_ledger[display_cols].to_csv(index=False).encode("utf-8-sig")
                 st.download_button(
                     label=f"💾 [{settlement_ym}] 상품별 정산 상세내역 CSV 다운로드",
-                    data=csv_backup_bytes, file_name=f"스마트스토어_정산장부_{settlement_ym}.csv",
-                    mime="text/csv", use_container_width=True,
+                    data=csv_backup_bytes,
+                    file_name=f"스마트스토어_정산장부_{settlement_ym}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
                 )
 
             with col_l_chart:
@@ -2533,14 +2738,25 @@ try:
             pretty_monthly_preview = (
                 f"📌 [구글 시트 '월별_수익지출_요약' 탭 A열 클릭 후 Ctrl+V 하면 7칸에 자동 입력됩니다]\n"
                 f"• 기준월: {settlement_ym} | • 총매출액: {total_rev:,}원 | • 도매원가합계: {total_wholesale_cost:,}원 | "
-                f"• 네이버수수료: {total_naver_fee:,}원 | • 광고및기타지출: {total_ad_and_extra:,}원 | • 최종순수익: {final_net_profit:,}원 ({overall_margin_rate:.1f}%)"
+                f"• 네이버수수료: {total_naver_fee:,}원 | • 광고및기타지출: {total_ad_and_extra:,}원 | • 최종순수익: {final_net_profit:,}원 ({overall_margin_rate:.1f}%)\n"
+                f"※ 참고: 무료배송 기준 정산으로 별도 차감된 배송비 합계는 {total_ship_cost:,}원입니다."
             )
-            render_copy_box(f"📥 [{settlement_ym}] 월간 정산 마감 데이터 한 줄 복사", tsv_monthly_row, "monthly_tsv", "#2563eb", 145, display_text=pretty_monthly_preview)
+            render_copy_box(
+                f"📥 [{settlement_ym}] 월간 정산 마감 데이터 한 줄 복사",
+                tsv_monthly_row,
+                "monthly_tsv",
+                "#2563eb",
+                160,
+                display_text=pretty_monthly_preview,
+            )
 
             df_m_valid = df_monthly_raw[df_monthly_raw["기준월"].astype(str).str.match(r"^20\d{2}-\d{2}")].copy()
             if not df_m_valid.empty:
                 for m_col in ["총매출액", "도매원가합계", "네이버수수료합계", "광고및기타지출", "최종순수익"]:
-                    df_m_valid[f"{m_col}_num"] = pd.to_numeric(df_m_valid.get(m_col, pd.Series([0]*len(df_m_valid))).astype(str).str.replace(r"[^0-9.-]", "", regex=True), errors="coerce").fillna(0)
+                    df_m_valid[f"{m_col}_num"] = pd.to_numeric(
+                        df_m_valid.get(m_col, pd.Series([0] * len(df_m_valid))).astype(str).str.replace(r"[^0-9.-]", "", regex=True),
+                        errors="coerce",
+                    ).fillna(0)
 
                 m_hist_left, m_hist_right = st.columns([1.3, 1.2], gap="large")
                 with m_hist_left:
@@ -2573,20 +2789,25 @@ try:
                             <div style="width:100%;height:10px;background:#0f172a;border-radius:999px;overflow:hidden;"><div style="width:{net_w}%;height:100%;background:#10b981;"></div></div>
                         </div>
                         """
-                    components.html(f"<!DOCTYPE html><html><body style='margin:0;font-family:Malgun Gothic,sans-serif;'><div style='background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;'><div style='font-size:12px;color:#94a3b8;margin-bottom:10px;'>🟦 파란 바: 월 총매출액 | 🟩 초록 바: 월 최종 순수익</div>{m_bars_html}</div></body></html>", height=max(180, len(df_m_valid) * 62 + 50), scrolling=True)
+                    components.html(
+                        f"<!DOCTYPE html><html><body style='margin:0;font-family:Malgun Gothic,sans-serif;'><div style='background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px;'><div style='font-size:12px;color:#94a3b8;margin-bottom:10px;'>🟦 파란 바: 월 총매출액 | 🟩 초록 바: 월 최종 순수익</div>{m_bars_html}</div></body></html>",
+                        height=max(180, len(df_m_valid) * 62 + 50),
+                        scrolling=True,
+                    )
 
             st.markdown("---")
-            st.markdown("#### 🧾 [매월 초 10일 전 필수!] 세금 폭탄 막는 도매처 매입 세금계산서 & 지출증빙 체크리스트")
-            st.caption("도매처 예치금(이머니)으로 발주한 내역은 **익월 10일 전까지 전자세금계산서(또는 지출증빙 현금영수증)**가 정상 발행되었는지 확인해야 부가세와 종합소득세에서 100% 비용 공제를 받습니다!")
-            tx_chk1 = st.checkbox("1️⃣ [도매매/도매꾹] 마이페이지 ➔ 세금계산서/현금영수증 메뉴에서 전월 구매확정 건 전자세금계산서 발행 완료 확인")
+            st.markdown("#### 🧾 [매월 초 10일 전 권장] 도매처 매입 세금계산서 & 지출증빙 체크리스트")
+            st.caption("도매처 예치금(이머니) 등으로 발주한 내역은 보통 익월 10일 전까지 전자세금계산서(또는 지출증빙 현금영수증) 발행 여부를 확인해 두어야 부가세·종합소득세 신고 시 비용 누락을 줄일 수 있습니다.")
+            tx_chk1 = st.checkbox("1️⃣ [도매매/도매꾹/도매의신] 마이페이지 ➔ 세금계산서/현금영수증 메뉴에서 전월 구매확정 건 전자세금계산서 발행 완료 확인")
             tx_chk2 = st.checkbox("2️⃣ [오너클랜/기타 도매처] 정산관리 ➔ 전월 발주분 매입 세금계산서 국세청(홈택스) 전송 여부 확인")
             tx_chk3 = st.checkbox("3️⃣ [스마트스토어 센터] 정산관리 ➔ 세금계산서 조회에서 '네이버페이 수수료 매입 세금계산서' 금액 대조 완료")
             tx_chk4 = st.checkbox("4️⃣ [국세청 홈택스] 위탁 발주에 사용하는 사업자 신용/체크카드가 홈택스 '사업용신용카드'에 등록되어 있는지 확인")
             if all([tx_chk1, tx_chk2, tx_chk3, tx_chk4]):
-                st.success("🛡️ 이번 달 매입 지출증빙 점검이 100% 완료되었습니다! 누락되는 비용 없이 완벽히 절세 중입니다.")
+                st.success("🛡️ 이번 달 주요 매입 지출증빙 점검 항목을 모두 확인하셨습니다.")
 
         with sub_f_tier:
             st.subheader("👑 스마트스토어 등급 상승 (씨앗 ➡️ 새싹 ➡️ 파워 ➡️ 빅파워) 달성 시뮬레이터")
+            st.caption("※ 등급 기준은 네이버 정책 변경에 따라 달라질 수 있으므로 스마트스토어 센터 공지도 함께 확인하세요.")
             tr1, tr2, tr3 = st.columns(3)
             with tr1:
                 curr_3m_cnt = st.number_input("최근 3개월 누적 판매 건수 (건)", value=int(total_qty_sold * 2), step=10)
@@ -2597,7 +2818,7 @@ try:
 
             tiers = [
                 ("🌱 새싹 등급", 100, 2000000),
-                ("⚡ 파워 등급 (1차 핵심 목표!)", 300, 8000000),
+                ("⚡ 파워 등급 (1차 핵심 목표)", 300, 8000000),
                 ("🔥 빅파워 등급", 1500, 40000000),
                 ("💎 프리미엄 등급", 4000, 80000000),
             ]
@@ -2611,7 +2832,7 @@ try:
                 daily_need_rev = int(need_rev / remain_days) if remain_days > 0 else need_rev
 
                 with st.container(border=True):
-                    st.markdown(f"#### {t_name} (기준: 3개월 {req_cnt:,}건 이상 & 매출 {req_rev:,}원 이상)")
+                    st.markdown(f"#### {t_name} (참고 기준: 3개월 {req_cnt:,}건 이상 & 매출 {req_rev:,}원 이상)")
                     tc1, tc2 = st.columns(2)
                     with tc1:
                         st.progress(cnt_pct / 100.0, text=f"📦 판매건수 달성률: {cnt_pct:.1f}% ({curr_3m_cnt:,} / {req_cnt:,}건)")
@@ -2619,21 +2840,19 @@ try:
                         st.progress(rev_pct / 100.0, text=f"💰 매출액 달성률: {rev_pct:.1f}% ({curr_3m_rev:,} / {req_rev:,}원)")
 
                     if need_cnt == 0 and need_rev == 0:
-                        st.success(f"🎉 축하합니다! 이미 **{t_name}** 달성 조건을 모두 충족하셨습니다!")
+                        st.success(f"🎉 **{t_name}** 참고 기준(건수·매출)을 모두 충족하셨습니다. (판매자 평점·취소율 등 추가 조건 확인 필요)")
                     else:
-                        st.info(f"🎯 **남은 목표:** 건수 **{need_cnt:,}건** / 매출 **{need_rev:,}원** 추가 필요 👉 앞으로 {remain_days}일간 **하루 평균 {daily_need_cnt:.1f}건 ({daily_need_rev:,}원/일)** 판매하면 달성!")
+                        st.info(f"🎯 **남은 목표:** 건수 **{need_cnt:,}건** / 매출 **{need_rev:,}원** 추가 필요 👉 앞으로 {remain_days}일간 **하루 평균 {daily_need_cnt:.1f}건 ({daily_need_rev:,}원/일)** 판매 시 도달")
 
-        # ------------------------------------------
-        # [56번 신규 핵심 기능] 나만의 묶음세트 기획 & 자동 생성 스튜디오
-        # ------------------------------------------
         with sub_f_bundle:
             st.subheader("🎁 나만의 묶음세트 기획 & 자동 생성 스튜디오 (최저가 비교 탈출용)")
             st.write(
-                "도매처 단품 그대로 올리면 최저가 경쟁에 밀립니다. **같은 도매처의 1~2천 원대 소모품·전용 파우치를 합배송으로 묶어 "
-                "'풀패키지'로 구성**하면 가격 비교에서 완전히 벗어나 마진을 2배 가까이 키울 수 있습니다!"
+                "도매처 단품 그대로 올리면 최저가 경쟁에 밀리기 쉽습니다. **같은 도매처의 1~2천 원대 소모품·전용 파우치를 합배송으로 묶어 "
+                "'풀패키지'로 구성**하면 단순 단품 비교에서 벗어나 마진 여력을 키우는 데 유리합니다."
             )
 
             bs_sel = st.selectbox("1️⃣ 묶음세트로 기획할 본품 선택 (시트 연동 또는 직접 입력)", product_list, key="bs_prod_sel")
+            bs_min_p = 0
             if bs_sel != "➕ [직접 수동 입력 / 신규 상품 작성]":
                 bs_idx = int(bs_sel.split(" | ")[0])
                 bs_row = df.iloc[bs_idx]
@@ -2641,6 +2860,9 @@ try:
                 def_bs_w = int(bs_row.get("도매원가_num", 16500))
                 def_bs_s = int(bs_row.get("판매가_num", 28900))
                 def_bs_ship = int(bs_row.get("배송비_num", 3000))
+                bs_min_p = extract_min_price_warning(str(bs_row.get("메모_str", "")))
+                if bs_min_p > 0:
+                    st.warning(f"⚠️ 이 상품의 시트 메모 기준 판매준수가는 **{bs_min_p:,}원**입니다. 할인·쿠폰 적용 후 최종 실결제가가 준수가 미만으로 내려가지 않도록 확인하세요.")
             else:
                 def_bs_name = "캠핑용 초경량 감성 우드 롤테이블"
                 def_bs_w = 16500
@@ -2654,12 +2876,14 @@ try:
                 bs_main_s = st.number_input("옵션① 실속 단품 판매가 (원)", value=def_bs_s, step=500, key="bs_m_s")
             with bs_c2:
                 bs_gift_name = st.text_input("함께 묶을 사은품/소모품명", value="전용 방수 파우치 + S자 고리 4개", key="bs_g_name")
-                bs_gift_w = st.number_input("사은품 도매원가 (원, 동일 도매처 합배송)", value=1800, step=200, key="bs_g_w")
+                bs_gift_w = st.number_input("사은품 도매원가 (원, 동일 도매처 합배송 가정)", value=1800, step=200, key="bs_g_w")
                 bs_pkg_add = st.number_input("옵션② 풀패키지 추가금 (원)", value=4900, step=100, key="bs_pkg_add")
             with bs_c3:
                 bs_ship = st.number_input("도매처 1회 출고 택배비 (원)", value=def_bs_ship, step=500, key="bs_ship")
-                bs_double_disc = st.number_input("옵션③ 1+1 더블 풀세트 할인액 (원)", value=3000, step=500, key="bs_d_disc")
+                bs_double_disc = st.number_input("옵션③ 2세트 구성 할인액 (원)", value=3000, step=500, key="bs_d_disc")
                 bs_free_ship = st.checkbox("옵션②·③ 무료배송 혜택 적용", value=True, key="bs_free_ship")
+
+            st.caption(f"※ 동일 공급사 합배송 1회 부과 가정 · 수수료 {ledger_fee_rate:.2f}% 기준 (캔·유리병 등 무거운 묶음은 도매처 장바구니에서 실제 배송비 확인 필요)")
 
             fee_r_bs = ledger_fee_rate / 100.0
             opt1_price = bs_main_s
@@ -2681,32 +2905,45 @@ try:
                 f"📦 **옵션① 실속 단품**\n\n"
                 f"- 판매가: **{opt1_price:,}원** (+배송비 {bs_ship:,}원)\n"
                 f"- 구성: 본품 1개\n"
-                f"- **개당 순수익: `{opt1_net:,}원`**"
+                f"- **개당 예상 순수익: `{opt1_net:,}원`**"
             )
             bm2.success(
                 f"🔥 **옵션② [MD추천] 풀패키지**\n\n"
                 f"- 판매가: **{opt2_price:,}원** ({'무료배송' if bs_free_ship else '유료배송'})\n"
                 f"- 구성: 본품 1 + {bs_gift_name}\n"
-                f"- **건당 순수익: `{opt2_net:,}원`** (단품 대비 **{opt2_net - opt1_net:+,}원**)"
+                f"- **건당 예상 순수익: `{opt2_net:,}원`** (단품 대비 **{opt2_net - opt1_net:+,}원**)"
             )
             bm3.warning(
-                f"👑 **옵션③ 1+1 더블 풀세트**\n\n"
+                f"👑 **옵션③ 2세트 구성 패키지**\n\n"
                 f"- 판매가: **{opt3_price:,}원** ({'무료배송' if bs_free_ship else '유료배송'})\n"
                 f"- 구성: 본품 2 + {bs_gift_name} 2세트\n"
-                f"- **건당 순수익: `{opt3_net:,}원`** (단품 대비 **{opt3_net - opt1_net:+,}원**)"
+                f"- **건당 예상 순수익: `{opt3_net:,}원`** (단품 대비 **{opt3_net - opt1_net:+,}원**)"
             )
 
-            # 스마트스토어 +50% 옵션가 규정 자동 체크
+            # 판매준수가 하회 여부 체크 (이미 2세트/1+1 상품이면 이중 곱셈 방지)
+            if bs_min_p > 0:
+                is_already_bundle = any(tk in bs_main_name for tk in ["1+1", "2세트", "×2", "x2", "조합"])
+                violated = []
+                if opt1_price < bs_min_p:
+                    violated.append(f"단품({opt1_price:,}원, 준수가 {bs_min_p:,}원 미만)")
+                if opt2_price < bs_min_p:
+                    violated.append(f"풀패키지({opt2_price:,}원, 준수가 {bs_min_p:,}원 미만)")
+                if (not is_already_bundle) and (opt3_price < bs_min_p * 2):
+                    violated.append(f"2세트({opt3_price:,}원, 준수가×2={bs_min_p * 2:,}원 미만)")
+                if violated:
+                    st.error("🚨 **[판매준수가 위반 주의!]** " + ", ".join(violated) + " — 공급 중단 예방을 위해 가격·쿠폰을 조정하세요.")
+
+            # 스마트스토어 +50% 옵션가 규정 참고 체크
             max_legal_add = int(opt1_price * 0.5) if opt1_price >= 10000 else opt1_price
             opt3_add_amt = opt3_price - opt1_price
             if opt3_add_amt > max_legal_add:
                 st.error(
-                    f"🚨 **[네이버 옵션가 +50% 한도 초과 감지!]** 대표가({opt1_price:,}원) 기준 최대 허용 옵션 추가금은 `+{max_legal_add:,}원`입니다.\n"
+                    f"🚨 **[네이버 옵션가 +50% 한도 초과 주의!]** 대표가({opt1_price:,}원) 기준 허용 옵션 추가금은 통상 `+{max_legal_add:,}원`까지입니다.\n"
                     f"- 옵션③ 추가금(`+{opt3_add_amt:,}원`)이 한도를 넘으므로, **① '옵션② 풀패키지({opt2_price:,}원)'를 대표 판매가로 설정**하거나 "
-                    f"**② 1+1 더블 세트는 별도 상품(또는 추가상품)으로 등록**하시면 페널티 없이 합법 등록됩니다!"
+                    f"**② 2세트 구성은 별도 상품(또는 추가상품)으로 등록**하세요."
                 )
             else:
-                st.success(f"🛡️ **[네이버 옵션 추가금 규정 통과!]** 모든 옵션 추가금이 합법 한도(`+{max_legal_add:,}원`) 이내로 안전하게 등록 가능합니다.")
+                st.success(f"🛡️ **[네이버 옵션 추가금 기준 통과]** 옵션 추가금이 한도(`+{max_legal_add:,}원`) 이내입니다.")
 
             bs_left, bs_right = st.columns([1.0, 1.25], gap="large")
             with bs_left:
@@ -2714,8 +2951,8 @@ try:
                     f"[스마트스토어 옵션 입력 복사용 세트]\n"
                     f"• 옵션명: 구성 선택\n"
                     f"1) 01. 실속 단품 ({bs_main_name}) | 추가금: 0원 | 판매가: {opt1_price:,}원\n"
-                    f"2) 02. [BEST] 풀패키지 ({bs_main_name} + {bs_gift_name}) | 추가금: +{bs_pkg_add:,}원 | 판매가: {opt2_price:,}원\n"
-                    f"3) 03. [초특가] 1+1 더블 풀세트 (본품2 + {bs_gift_name} 2세트) | 추가금: +{opt3_add_amt:,}원 | 판매가: {opt3_price:,}원\n\n"
+                    f"2) 02. [추천] 풀패키지 ({bs_main_name} + {bs_gift_name}) | 추가금: +{bs_pkg_add:,}원 | 판매가: {opt2_price:,}원\n"
+                    f"3) 03. [세트할인] 2세트 구성 (본품2 + {bs_gift_name} 2세트) | 추가금: +{opt3_add_amt:,}원 | 판매가: {opt3_price:,}원\n\n"
                     f"[추천 묶음 상품명]\n"
                     f"{bs_main_name} + {bs_gift_name} 풀세트 구성 패키지"
                 )
@@ -2723,6 +2960,8 @@ try:
 
             with bs_right:
                 ship_txt_badge = "무료배송" if bs_free_ship else "유료배송"
+                safe_bs_main = bs_main_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                safe_bs_gift = bs_gift_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                 bs_card_html = f"""
                 <!DOCTYPE html><html><head><meta charset="utf-8">
                 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -2733,29 +2972,29 @@ try:
                     <div id="bundleCardBox" style="background:#ffffff;border:3px solid #1e293b;border-radius:14px;overflow:hidden;max-width:650px;margin:0 auto;">
                         <div style="background:#1e293b;color:#ffffff;padding:16px 20px;text-align:center;">
                             <div style="font-size:12px;color:#facc15;font-weight:900;letter-spacing:1px;">PACKAGE COMPARISON GUIDE</div>
-                            <div style="font-size:20px;font-weight:900;margin-top:4px;">🎁 [{bs_main_name}] 나에게 딱 맞는 구성 고르기</div>
+                            <div style="font-size:20px;font-weight:900;margin-top:4px;">🎁 [{safe_bs_main}] 나에게 딱 맞는 구성 고르기</div>
                         </div>
                         <div style="padding:18px;background:#f8fafc;">
                             <table width="100%" style="border-collapse:collapse;text-align:center;font-size:13px;background:#ffffff;">
                                 <tr bgcolor="#334155" style="color:#ffffff;font-weight:900;">
                                     <td style="padding:10px;border:1px solid #cbd5e1;width:30%;">옵션① 실속 단품</td>
-                                    <td style="padding:10px;border:1px solid #cbd5e1;width:36%;background:#03c75a;">🔥 옵션② BEST 풀패키지</td>
-                                    <td style="padding:10px;border:1px solid #cbd5e1;width:34%;background:#e11d48;">👑 옵션③ 1+1 더블세트</td>
+                                    <td style="padding:10px;border:1px solid #cbd5e1;width:36%;background:#03c75a;">🔥 옵션② 추천 풀패키지</td>
+                                    <td style="padding:10px;border:1px solid #cbd5e1;width:34%;background:#e11d48;">👑 옵션③ 2세트 구성</td>
                                 </tr>
                                 <tr>
                                     <td style="padding:12px 8px;border:1px solid #cbd5e1;color:#334155;">본품 1개 단독 구성</td>
-                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#ecfdf5;font-weight:900;color:#065f46;">본품 1개 +<br>{bs_gift_name}</td>
-                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-weight:900;color:#9f1239;">본품 2개 +<br>{bs_gift_name} 2세트</td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#ecfdf5;font-weight:900;color:#065f46;">본품 1개 +<br>{safe_bs_gift}</td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-weight:900;color:#9f1239;">본품 2개 +<br>{safe_bs_gift} 2세트</td>
                                 </tr>
                                 <tr>
                                     <td style="padding:12px 8px;border:1px solid #cbd5e1;font-size:16px;font-weight:900;color:#111;">{opt1_price:,}원<div style="font-size:11px;color:#64748b;font-weight:normal;">배송비 별도</div></td>
                                     <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#ecfdf5;font-size:18px;font-weight:900;color:#03c75a;">{opt2_price:,}원<div style="font-size:11px;color:#065f46;">🚚 {ship_txt_badge}</div></td>
-                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-size:18px;font-weight:900;color:#e11d48;">{opt3_price:,}원<div style="font-size:11px;color:#9f1239;">🎉 {bs_double_disc:,}원 즉시할인</div></td>
+                                    <td style="padding:12px 8px;border:1px solid #cbd5e1;background:#fff1f2;font-size:18px;font-weight:900;color:#e11d48;">{opt3_price:,}원<div style="font-size:11px;color:#9f1239;">🎉 {bs_double_disc:,}원 세트할인</div></td>
                                 </tr>
                             </table>
                         </div>
                         <div style="background:#ffffff;padding:10px 16px;text-align:center;font-size:12.5px;font-weight:800;color:#1e3a8a;border-top:1px solid #e2e8f0;">
-                            💡 10명 중 8명이 선택하는 [옵션② 풀패키지]로 사은품까지 한 번에 받아보세요!
+                            💡 사은품까지 한 번에 챙기시려면 [옵션② 풀패키지] 구성을 추천드립니다!
                         </div>
                     </div>
                     <script>
@@ -2782,10 +3021,10 @@ try:
                 b_bundle_disc = st.number_input("2개 구매 시 고객 추가할인액 (원)", value=2000, step=500)
 
             w_ship_rule = st.radio(
-                "🚨 [필수 확인!] 도매처 상세페이지의 '묶음배송 / 택배비 부과 조건'을 선택하세요",
+                "🚨 [필수 확인] 도매처 상세페이지의 '묶음배송 / 택배비 부과 조건'을 선택하세요",
                 [
                     "🟢 합배송 가능 (고객이 2~3개를 사도 도매처 택배비는 1번만 부과됨)",
-                    "🔴 묶음배송 불가 / 수량별 반복 부과 (부피 큰 캠핑/가구 등 1개마다 택배비가 각각 부과됨!)",
+                    "🔴 묶음배송 불가 / 수량별 반복 부과 (부피 큰 캠핑/가구 등 1개마다 택배비가 각각 부과됨)",
                 ],
                 horizontal=True,
             )
@@ -2807,14 +3046,14 @@ try:
 
             if "🔴" in w_ship_rule:
                 st.error(
-                    f"🚨 **[개별배송 함정 경보!]** 이 상품은 도매처에서 수량마다 택배비를 중복 부과(2개 주문 시 택배비 {actual_w_ship_2:,}원, 3개 주문 시 {actual_w_ship_3:,}원)합니다! "
-                    "스마트스토어 등록 시 반드시 배송비 템플릿을 **'수량별 반복부과(1개당 3,000원)'**로 설정하고 **'묶음배송 불가'**로 체크하셔야 역마진을 피할 수 있습니다!"
+                    f"🚨 **[개별배송 함정 경보]** 이 상품은 도매처에서 수량마다 택배비를 중복 부과(2개 주문 시 {actual_w_ship_2:,}원, 3개 주문 시 {actual_w_ship_3:,}원)합니다. "
+                    f"스마트스토어 등록 시 배송비 템플릿을 **'수량별 반복부과(1개당 {b_ship_cost:,}원)'**로 설정하고 **'묶음배송 불가'**로 체크해 역마진을 방지하세요."
                 )
 
             bc1, bc2, bc3 = st.columns(3)
-            bc1.info(f"📦 **단품 1개 판매 시 (유료배송)**\n\n- 고객 결제액: {b_unit_s:,}원 (+배송비 {b_ship_cost:,}원)\n- **내 통장 순수익: {single_net:,}원**")
-            bc2.success(f"🔥 **2개 세트 ({b_bundle_disc:,}원 할인 + 무료배송 시)**\n\n- 도매처 지출 택배비: {actual_w_ship_2:,}원\n- **내 통장 순수익: {bundle2_net:,}원** (단품 대비 **{bundle2_net - single_net:+,}원**)")
-            bc3.warning(f"👑 **3개 세트 ({b_bundle_disc*2:,}원 할인 + 무료배송 시)**\n\n- 도매처 지출 택배비: {actual_w_ship_3:,}원\n- **내 통장 순수익: {bundle3_net:,}원** (단품 대비 **{bundle3_net - single_net:+,}원**)")
+            bc1.info(f"📦 **단품 1개 판매 시 (유료배송)**\n\n- 고객 결제액: {b_unit_s:,}원 (+배송비 {b_ship_cost:,}원)\n- **예상 순수익: {single_net:,}원**")
+            bc2.success(f"🔥 **2개 세트 ({b_bundle_disc:,}원 할인 + 무료배송 시)**\n\n- 도매처 지출 택배비: {actual_w_ship_2:,}원\n- **예상 순수익: {bundle2_net:,}원** (단품 대비 **{bundle2_net - single_net:+,}원**)")
+            bc3.warning(f"👑 **3개 세트 ({b_bundle_disc*2:,}원 할인 + 무료배송 시)**\n\n- 도매처 지출 택배비: {actual_w_ship_3:,}원\n- **예상 순수익: {bundle3_net:,}원** (단품 대비 **{bundle3_net - single_net:+,}원**)")
 
             st.markdown("---")
             st.markdown("#### ➕ 2. 스마트스토어 '추가상품(소모품·전용케이스 업셀링)' 조합 마진 시뮬레이터")
@@ -2834,15 +3073,20 @@ try:
             monthly_extra_profit = addon_unit_net * expected_addon_sales
 
             uc1, uc2, uc3 = st.columns(3)
-            uc1.metric("💎 추가상품 1개당 순수익 (합배송비 0원)", f"+{addon_unit_net:,}원", f"마진율 {(addon_unit_net/addon_s_price*100) if addon_s_price>0 else 0:.1f}%")
+            uc1.metric(
+                "💎 추가상품 1개당 예상 순수익 (합배송 가정)",
+                f"+{addon_unit_net:,}원",
+                f"마진율 {(addon_unit_net / addon_s_price * 100) if addon_s_price > 0 else 0:.1f}%",
+            )
             uc2.metric(f"📦 월 예상 추가상품 판매량 ({addon_pick_rate}% 선택)", f"{expected_addon_sales}개 / 월")
-            uc3.metric("🚀 추가상품 세팅으로 늘어나는 월 보너스 순수익", f"+{monthly_extra_profit:,}원 / 월", f"연간 +{monthly_extra_profit*12:,}원 추가 수익!")
+            uc3.metric("🚀 월 추가 예상 순수익", f"+{monthly_extra_profit:,}원 / 월", f"연간 환산 +{monthly_extra_profit * 12:,}원")
 
         with sub_f4:
-            st.markdown("#### 📉 1. [블로그·카페 직접 유입 vs 네이버 쇼핑 검색] 수수료 절감액 정밀 계산기")
+            st.markdown("#### 📉 1. [블로그·카페 직접 유입 vs 네이버 쇼핑 검색] 수수료 절감액 추정 계산기")
+            st.caption("※ 기본 주문관리 수수료·쇼핑 연동 수수료율은 매출 등급 및 네이버 수수료 정책에 따라 달라질 수 있으므로 실제 정산률에 맞춰 조정하세요.")
             fc1, fc2, fc3 = st.columns(3)
             with fc1:
-                ch_monthly_rev = st.number_input("기준 월 총 매출액 (원)", value=int(total_rev), step=500000)
+                ch_monthly_rev = st.number_input("기준 월 총 매출액 (원)", value=max(0, int(total_rev)), step=500000)
             with fc2:
                 blog_direct_share = st.slider("내 블로그·카페 직접 링크 유입 결제 비중 (%)", 0, 100, 65)
             with fc3:
@@ -2859,9 +3103,9 @@ try:
             saved_fee_by_blog = fee_if_all_search - actual_blended_fee
 
             f_col1, f_col2, f_col3 = st.columns(3)
-            f_col1.metric("🏪 100% 쇼핑 검색 유입 시 총 수수료", f"{fee_if_all_search:,}원", f"수수료율 {base_pay_fee_pct + shopping_link_fee_pct:.2f}% 적용")
-            f_col2.metric(f"📝 블로그·카페 {blog_direct_share}% 유입 시 실제 수수료", f"{actual_blended_fee:,}원", f"-{saved_fee_by_blog:,}원 절감!")
-            f_col3.metric("🎉 블로그·카페 운영으로 아낀 수수료 보너스", f"+{saved_fee_by_blog:,}원 / 월", f"1년 누적 +{saved_fee_by_blog*12:,}원 절약!")
+            f_col1.metric("🏪 100% 쇼핑 검색 유입 시 추정 수수료", f"{fee_if_all_search:,}원", f"수수료율 {base_pay_fee_pct + shopping_link_fee_pct:.2f}% 가정")
+            f_col2.metric(f"📝 블로그·카페 {blog_direct_share}% 유입 시 추정 수수료", f"{actual_blended_fee:,}원", f"-{saved_fee_by_blog:,}원 절감")
+            f_col3.metric("🎉 직접 유입으로 아낀 월 추정 수수료", f"+{saved_fee_by_blog:,}원 / 월", f"1년 환산 +{saved_fee_by_blog * 12:,}원")
 
             st.markdown("---")
             st.markdown("#### 🏷️ 2. 목표 마진 역산 & 심리적 단수 가격(900원/800원) · 가격대 필터 맞춤 설계기")
@@ -2869,16 +3113,17 @@ try:
             with sim_c1:
                 sim_w_cost = st.number_input("1️⃣ 도매 공급원가 (원)", value=13000, step=500)
             with sim_c2:
-                sim_ship_subsidy = st.number_input("2️⃣ 배송비 보조금 (원)", value=0, step=500)
+                sim_ship_subsidy = st.number_input("2️⃣ 배송비 부담금 (원, 무료배송 시 입력)", value=2800, step=100)
             with sim_c3:
                 sim_coupon = st.number_input("3️⃣ 스토어 할인 쿠폰액 (원)", value=1000, step=500)
             with sim_c4:
                 sim_target_profit = st.number_input("4️⃣ 개당 목표 순수익 (원)", value=6000, step=500)
 
             fee_ratio = ledger_fee_rate / 100.0
-            required_actual_pay = int(round((sim_w_cost + sim_ship_subsidy + sim_target_profit) / (1.0 - fee_ratio), -2))
+            denom = max(1.0 - fee_ratio, 0.01)
+            required_actual_pay = int(round((sim_w_cost + sim_ship_subsidy + sim_target_profit) / denom, -2))
             recommended_list_price = required_actual_pay + sim_coupon
-            bep_price = int(round((sim_w_cost + sim_ship_subsidy) / (1.0 - fee_ratio), -1))
+            bep_price = int(round((sim_w_cost + sim_ship_subsidy) / denom, -1))
 
             thousand_base = (required_actual_pay // 1000) * 1000
             psych_opt1 = thousand_base - 100 if thousand_base > bep_price else thousand_base + 900
@@ -2893,17 +3138,17 @@ try:
             res_c1.info(
                 f"🎯 **[정석 역산가] 실결제가 `{required_actual_pay:,}원`**\n\n"
                 f"- 스토어 등록가(쿠폰포함): **{recommended_list_price:,}원**\n"
-                f"- 개당 순수익: **{sim_target_profit:,}원** (손익분기점: {bep_price:,}원)"
+                f"- 개당 목표 순수익: **{sim_target_profit:,}원** (손익분기점: ~{bep_price:,}원)"
             )
             res_c2.success(
                 f"🔥 **[심리적 단수가격 추천] 실결제가 `{psych_opt1:,}원`**\n\n"
                 f"- 스토어 등록가(쿠폰포함): **{psych_opt1 + sim_coupon:,}원**\n"
-                f"- 끝자리 900원 효과로 클릭률 상승! (개당 순수익: **{p1_net:,}원**)"
+                f"- 끝자리 900원 구성 (예상 순수익: **{p1_net:,}원**)"
             )
             res_c3.warning(
                 f"🏆 **[네이버 가격필터 공략가] 실결제가 `{decade_bracket:,}원`**\n\n"
                 f"- 스토어 등록가(쿠폰포함): **{decade_bracket + sim_coupon:,}원**\n"
-                f"- 앞자리 만원대 필터에 걸리는 황금 가격! (개당 순수익: **{p3_net:,}원**)"
+                f"- 앞자리 만원대 필터 공략 (예상 순수익: **{p3_net:,}원**)"
             )
 
             st.markdown("---")
@@ -2914,16 +3159,16 @@ try:
             with ro2:
                 ad_unit_margin = st.number_input("광고비 제외 개당 순마진 (원)", value=int(sim_target_profit), step=500)
             with ro3:
-                ad_conv_rate = st.number_input("예상 구매전환율 (%, 보통 2.0 ~ 4.0%)", value=2.5, step=0.5, min_value=0.1)
+                ad_conv_rate = st.number_input("예상 구매전환율 (%, 통상 2.0 ~ 4.0%)", value=2.5, step=0.5, min_value=0.1)
 
             bep_roas = (ad_prod_price / ad_unit_margin * 100) if ad_unit_margin > 0 else 9999.0
             max_cpc = int(ad_unit_margin * (ad_conv_rate / 100.0))
             rec_cpc = int(max_cpc * 0.65)
 
             rc1, rc2, rc3 = st.columns(3)
-            rc1.metric("🚨 손익분기 최소 ROAS", f"{bep_roas:.0f}%", "이 ROAS 밑이면 광고할수록 적자!")
-            rc2.metric("🛑 손익분기 최대 클릭단가 (Max CPC)", f"{max_cpc:,}원", f"전환율 {ad_conv_rate}% 기준 본전 입찰가")
-            rc3.metric("✅ 수익 확보 권장 입찰가", f"{rec_cpc:,}원", "순마진의 35% 이상 보존 입찰가")
+            rc1.metric("🚨 손익분기 최소 ROAS", f"{bep_roas:.0f}%", "이 수준 미만이면 적자 위험")
+            rc2.metric("🛑 손익분기 최대 클릭단가 (Max CPC)", f"{max_cpc:,}원", f"전환율 {ad_conv_rate}% 기준 추정치")
+            rc3.metric("✅ 수익 확보 참고 입찰가", f"{rec_cpc:,}원", "순마진 약 35% 보존 가정")
 
             st.markdown("---")
             st.markdown("#### 💳 4. 위탁판매 '선결제 운전자금(돈 묶임 방지)' & 캐시플로우 시뮬레이터")
@@ -2933,7 +3178,7 @@ try:
             with cf2:
                 avg_wholesale_unit = st.number_input("주문 1건당 평균 도매 발주원가+택배비 (원)", value=15000, step=1000)
             with cf3:
-                settle_cycle_days = st.slider("네이버 정산 입금까지 걸리는 평균 소요일 (빠른정산 3일 / 일반정산 8~10일)", min_value=2, max_value=15, value=8)
+                settle_cycle_days = st.slider("네이버 정산 입금까지 평균 소요일 (빠른정산 약 3일 / 일반 약 8~10일)", min_value=2, max_value=15, value=8)
 
             daily_outflow = daily_avg_orders * avg_wholesale_unit
             required_working_capital = daily_outflow * settle_cycle_days
@@ -2942,17 +3187,18 @@ try:
             cfc1, cfc2, cfc3 = st.columns(3)
             cfc1.metric("💸 하루 도매처 선결제 발주액", f"{daily_outflow:,}원 / 일")
             cfc2.metric(f"⏳ 정산 전 묶이는 돈 ({settle_cycle_days}일 기준)", f"{required_working_capital:,}원")
-            cfc3.metric("🛡️ 권장 안전 운전자금 (여유분 +30%)", f"{safety_capital:,}원", "통장 잔고 또는 사업자 카드 한도 권장액")
+            cfc3.metric("🛡️ 권장 안전 운전자금 (여유분 +30%)", f"{safety_capital:,}원", "통장 잔고 또는 사업자 카드 한도 참고치")
 
             st.markdown("---")
-            st.markdown("#### 🏦 5. 간이과세자 / 일반과세자 예상 부가세 & 세금 적립금 계산기")
+            st.markdown("#### 🏦 5. 간이과세자 / 일반과세자 예상 부가세 & 세금 적립금 참고 계산기")
+            st.caption("※ 단순 적립금 추정용 참고치이며, 실제 세액은 적격증빙(세금계산서·사업용카드) 인정 범위, 공제 요건, 소득구간 및 현행 세법에 따라 달라지므로 신고 시 홈택스·세무사 확인을 권장합니다.")
             tx1, tx2, tx3 = st.columns(3)
             with tx1:
-                tax_type = st.radio("사업자 과세 유형 선택", ["간이과세자 (소매업 부가가치율 15% 적용)", "일반과세자 (매출세액 10% - 매입세액 10%)"])
+                tax_type = st.radio("사업자 과세 유형 선택", ["간이과세자 (소매업 부가가치율 15% 가정)", "일반과세자 (매출세액 - 매입세액 단순화)"])
             with tx2:
-                tax_rev = st.number_input("정산 기간 총 매출액 (원, VAT포함)", value=int(total_rev), step=100000)
+                tax_rev = st.number_input("정산 기간 총 매출액 (원, VAT포함 가정)", value=max(0, int(total_rev)), step=100000)
             with tx3:
-                tax_purchase = st.number_input("정산 기간 세금계산서 매입 합계 (원가+수수료+광고비)", value=int(total_expense), step=100000)
+                tax_purchase = st.number_input("정산 기간 세금계산서 매입 합계 (원가+배송+수수료+광고)", value=max(0, int(total_expense)), step=100000)
 
             if "간이" in tax_type:
                 est_vat = max(0, int(round(tax_rev * 0.015 - (tax_purchase / 1.1) * 0.005)))
@@ -2961,14 +3207,14 @@ try:
 
             est_income_tax_reserve = max(0, int(round((tax_rev - tax_purchase - est_vat) * 0.066)))
             tk1, tk2, tk3 = st.columns(3)
-            tk1.metric("🧾 예상 부가가치세 (VAT)", f"{est_vat:,}원")
-            tk2.metric("🏦 종합소득세 대비 권장 적립액 (6.6%)", f"{est_income_tax_reserve:,}원")
-            tk3.metric("💰 세금 통장에 미리 빼둘 총액", f"{est_vat + est_income_tax_reserve:,}원")
+            tk1.metric("🧾 예상 부가가치세 (단순 추정)", f"~{est_vat:,}원")
+            tk2.metric("🏦 종합소득세 대비 적립 참고액 (6.6% 가정)", f"~{est_income_tax_reserve:,}원")
+            tk3.metric("💰 세금 통장에 미리 빼둘 참고 총액", f"~{est_vat + est_income_tax_reserve:,}원")
 
         with sub_f5:
             st.subheader("📊 구글 시트 원본 데이터 & 바로가기")
             st.markdown(f"👉 **[여기를 클릭해 내 구글 시트(상품관리 및 월별 수익장부) 바로 열기]({SHEET_BASE_URL}/edit)**")
-            display_raw = [c for c in df.columns if not c.endswith("_num") and c != "상품선택"]
+            display_raw = [c for c in df.columns if not c.endswith("_num") and c not in ("상품선택", "메모_str")]
             st.dataframe(df[display_raw], use_container_width=True)
             st.dataframe(df_monthly_raw, use_container_width=True)
 
