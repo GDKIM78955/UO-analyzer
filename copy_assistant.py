@@ -17,6 +17,25 @@ THEME_OPTIONS = [
     "퍼플 라벤더 (#6d28d9)",
 ]
 
+BUNDLE_OPTIONS = [
+    "자동 감지 (상품명·사진 기준)",
+    "단품 (1종)",
+    "동일 제품 2세트 (수량 2배 표기 · 1+1 주의)",
+    "서로 다른 제품 조합 세트 (구성 1 · 구성 2 분리)",
+]
+BUNDLE_CODE_MAP = {
+    BUNDLE_OPTIONS[0]: "auto",
+    BUNDLE_OPTIONS[1]: "single",
+    BUNDLE_OPTIONS[2]: "double",
+    BUNDLE_OPTIONS[3]: "combo",
+}
+BUNDLE_CODE_TO_IDX = {
+    "auto": 0,
+    "single": 1,
+    "double": 2,
+    "combo": 3,
+}
+
 REVIEW_PLACEHOLDERS = {
     "rev1_user": "[실구매 후기 입력용] 구매 옵션·작성자",
     "rev1_text": "실제 구매자 리뷰가 쌓인 뒤 맛·마감·배송 등 원문 핵심 문장을 직접 옮겨 적으세요.",
@@ -60,7 +79,6 @@ def _extract_facts(p_name, memo_str, ship_cost=0):
         if m_single:
             min_price = int(m_single.group(1).replace(",", ""))
 
-    is_bundle = any(k in combined for k in ["조합", "2세트", "1+1", "×2", "x2"])
     bundle_unverified = "합배송 미확인" in memo_str
     manual_stock_check = any(k in memo_str for k in ["수동 재고 확인", "도매의신", "로그인"])
     tax_type = "과세" if "과세" in combined else ("면세" if "면세" in combined else "")
@@ -71,7 +89,6 @@ def _extract_facts(p_name, memo_str, ship_cost=0):
         "shelf_life": shelf_life,
         "volume": volume,
         "min_price": min_price,
-        "is_bundle": is_bundle,
         "bundle_unverified": bundle_unverified,
         "manual_stock_check": manual_stock_check,
         "tax_type": tax_type,
@@ -79,11 +96,27 @@ def _extract_facts(p_name, memo_str, ship_cost=0):
     }
 
 
+def detect_bundle_mode(p_name, memo_str=""):
+    t_name = str(p_name or "")
+    combined = f"{t_name} {memo_str or ''}"
+    if any(k in combined for k in ["조합세트", "조합 세트", "조합", "모음세트", "모음전", "혼합세트"]):
+        return "combo"
+    if re.search(r"[가-힣A-Za-z]{2,}\s*\+\s*[가-힣A-Za-z]{2,}", t_name):
+        return "combo"
+    if re.search(r"(?:^|\s|\)|\[)1\s*\+\s*1(?:\s|\)|\]|$)|2\s*세트|[×xX*]\s*2(?:\D|$)|2\s*묶음", combined):
+        return "double"
+    return "single"
+
+
 def detect_category(p_name, memo_str=""):
     t = f"{p_name} {memo_str}".lower()
-    if any(k in t for k in ["오일", "올리브", "아보카도", "아보오일", "참기름", "들기름", "식용유"]):
+    has_oil = any(k in t for k in ["오일", "올리브", "아보카도", "아보오일", "참기름", "들기름", "식용유"])
+    has_can = any(k in t for k in ["런천미트", "통조림", "햄", "스팸", "참치", "라면", "만두", "즉석", "간편식"])
+    if has_oil and has_can:
+        return "가공식품 · 오일/통조림 조합세트"
+    if has_oil:
         return "일반식품 · 오일류"
-    if any(k in t for k in ["런천미트", "통조림", "햄", "스팸", "참치", "라면", "만두", "즉석", "간편식"]):
+    if has_can:
         return "가공식품 · 통조림/간편식"
     if any(k in t for k in ["식품", "과일", "홍삼", "커피", "차", "음료", "과자", "소스", "김", "쌀"]):
         return "일반식품 · 음료/간식/선물세트"
@@ -96,7 +129,30 @@ def detect_category(p_name, memo_str=""):
     return "일반 잡화/라이프스타일"
 
 
-def build_rule_draft(p_name, memo_str, s_price, ship_cost=0):
+def _append_bundle_cautions(cautions, eff_mode):
+    if eff_mode == "combo":
+        items = [
+            "조합 세트 고시: [구성 1] / [구성 2]별로 식품유형·품목보고번호·원재료·알레르기·영양정보·소비기한·업소명을 각각 분리 기재하세요.",
+            "출고 형태 확인: 실제 한 박스 합포장인지 구성품별 개별 박스 발송인지 확인해 상세 상단에 안내하고, 병+캔 등 파손·무게에 따른 배송비 중복 부과 여부를 장바구니에서 체크하세요.",
+            "준수가·품절 관리: 판매준수가는 구성품 준수가 합산 기준으로 유지하고, 시트 메모 열에 보조 구성품 URL을 함께 적어 스캔 대상으로 관리하세요.",
+        ]
+    elif eff_mode == "double":
+        items = [
+            "`1+1` 표기 주의: 무료증정 행사가 아닌 합산 2세트라면 소비자 오인 소지가 있어 `2세트 구성` / `총 OO개 실속 세트`로 표기하는 편이 일반적으로 안전합니다.",
+            "판매준수가 합산: 쿠폰 적용 후 최종 실결제가가 `단품 준수가 × 2` 미만으로 내려가지 않게 설정하세요.",
+            "배송비 확인: 2세트 주문 시 도매처 배송비(1회 합배송 vs 수량별 반복 부과)를 장바구니에서 미리 확인하세요.",
+        ]
+    else:
+        items = []
+
+    for msg in items:
+        if msg not in cautions:
+            cautions.append(msg)
+    return cautions
+
+
+def build_rule_draft(p_name, memo_str, s_price, ship_cost=0, bundle_mode="auto"):
+    eff_mode = detect_bundle_mode(p_name, memo_str) if bundle_mode == "auto" else bundle_mode
     cat = detect_category(p_name, memo_str)
     facts = _extract_facts(p_name, memo_str, ship_cost)
 
@@ -122,8 +178,44 @@ def build_rule_draft(p_name, memo_str, s_price, ship_cost=0):
         cautions.append("합배송 미확인 태그가 있습니다. 장바구니에서 배송비 1회 부과 여부를 먼저 확인하세요.")
     if facts["manual_stock_check"]:
         cautions.append("폐쇄형/로그인 도매처 상품은 자동 품절 감지가 제한될 수 있어 주기적 수동 확인이 필요합니다.")
+    cautions = _append_bundle_cautions(cautions, eff_mode)
 
-    if cat == "일반식품 · 오일류":
+    if cat == "가공식품 · 오일/통조림 조합세트":
+        base = {
+            "p_sub": "오일과 통조림 반찬을 한 번에 챙기는 집밥·선물 조합 세트",
+            "badge_text": "🎁 인기 조합 선물세트",
+            "feat1": "오일+통조림 2종 구성으로 명절·집들이·가정용 활용에 적합",
+            "feat2": "구이·찌개·샐러드·볶음 등 일상 식탁 메뉴에 바로 활용",
+            "feat3": "구성품별 상세 표기(원재료·알레르기·소비기한)를 각각 분리 안내",
+            "spec_label1": "세트 구성",
+            "spec_val1": "구성 1·구성 2 각 사진/상세 확인",
+            "spec_label2": "소비기한 / 발송",
+            "spec_val2": f"구성품별 상이 / {cutoff_str}",
+            "comp_criteria1": "구성 다양성",
+            "comp_bad1": "단품별 따로 주문 시 배송비 부담",
+            "comp_good1": "오일+통조림 조합 한 번에 준비",
+            "comp_criteria2": "표시정보 안내",
+            "comp_bad2": "세트라 성분·알레르기 표기 혼동",
+            "comp_good2": "[구성 1]·[구성 2] 항목별 분리 고시",
+            "comp_criteria3": "출고 · 포장",
+            "comp_bad3": "발송 방식 안내 누락",
+            "comp_good3": "합포장/개별출고 여부 사전 확인 안내",
+            "q1_text": "구성품이 한 박스로 같이 오나요?",
+            "a1_text": "도매처 출고 조건(합포장 또는 개별 박스 분리 발송)을 확인해 기재하세요.",
+            "q2_text": "구성품별 원재료와 알레르기 정보는?",
+            "a2_text": "상세 하단 [구성 1] / [구성 2] 상품정보제공고시를 각각 확인해 주세요.",
+            "q3_text": "언제 발송되나요?",
+            "a3_text": f"{cutoff_str} (구성품 재고 변동 시 사전 안내).",
+            "promo_headline": "🎁 실속 오일+통조림 조합 구성",
+            "stock_limit": "구성품 중 1종이라도 품절 시 발송이 중단될 수 있습니다.",
+            "naver_points": [
+                "상단 구성 요약: [구성 1] 제품명·용량과 [구성 2] 제품명·용량을 나란히 표기",
+                "활용 제안: 샐러드/구이/찌개 등 두 구성품을 함께 쓰는 일상 식탁 예시",
+                "필수 분리 고시: 두 제품 정보를 섞지 말고 [구성 1] / [구성 2] 블록으로 나눠 모두 기재",
+                "발송·주의 안내: 합포장 또는 개별 발송 여부, 병·캔 파손 주의, 부정불량식품 신고 1399",
+            ],
+        }
+    elif cat == "일반식품 · 오일류":
         base = {
             "p_sub": "고소한 풍미로 샐러드·구이·일상 요리에 두루 쓰기 좋은 오일 구성",
             "badge_text": "🍽️ 홈쿡 · 선물용 추천 구성",
@@ -330,14 +422,30 @@ def build_rule_draft(p_name, memo_str, s_price, ship_cost=0):
             ],
         }
 
+    # 동일 제품 2세트 / 조합 세트 공통 보정 (규칙 기반)
+    if eff_mode == "double":
+        base["p_sub"] = "넉넉한 2세트 실속 구성으로 가족·지인 나눔과 쟁임에 적합"
+        base["badge_text"] = "📦 2세트 실속 구성"
+        base["promo_headline"] = "📦 넉넉한 2세트 구성 안내"
+        base["feat1"] = f"단품({vol_str}) × 2세트 구성으로 총 수량을 미리 확인해 기재"
+        if "2세트 총 수량(예: 단품×2)" not in " ".join(base["naver_points"]):
+            base["naver_points"].insert(0, "상단 표기: `1+1` 대신 `2세트 구성 / 총 OO개(총 OO g)`로 명확히 표기")
+    elif eff_mode == "combo" and cat != "가공식품 · 오일/통조림 조합세트":
+        base["badge_text"] = "🎁 2종 조합 선물세트"
+        base["promo_headline"] = "🎁 실속 조합 세트 구성 안내"
+        base["naver_points"].insert(0, "필수 분리 고시: [구성 1]과 [구성 2]의 사진·용량·필수 표기를 섞지 말고 블록으로 나눠 작성")
+        base["naver_points"].append("발송 형태: 한 박스 합포장인지 구성품별 개별 박스 출고인지 상세 상단에 명시")
+
     draft = {
         "p_name": p_name,
         "ship_info": ship_tag if ship_tag in SHIP_OPTIONS else "무료배송",
         "coupon_text": coupon_line,
         "category": cat,
+        "bundle_mode": eff_mode,
+        "bundle_summary": "",
         "source": "rule",
         "img_count": 0,
-        "gosi_dict": {},
+        "gosi_items": [],
         "gosi_text": "",
         "caution_notes": cautions,
     }
@@ -414,9 +522,10 @@ def _guess_mime(filename, raw_type=""):
     return "image/jpeg"
 
 
-def _prepare_image_parts(uploaded_files, max_count=3, max_raw_bytes=3_500_000):
+def _prepare_image_parts(uploaded_files, max_count=4, max_raw_bytes=2_500_000, max_total_bytes=12_000_000):
     parts = []
     warnings = []
+    total_raw = 0
     if not uploaded_files:
         return parts, warnings
 
@@ -431,7 +540,7 @@ def _prepare_image_parts(uploaded_files, max_count=3, max_raw_bytes=3_500_000):
                 continue
             mime = _guess_mime(uf.name, getattr(uf, "type", ""))
 
-            # 3.5MB를 넘는 대용량 파일만 가볍게 압축 (세로로 긴 상세표 글씨 보존)
+            # 2.5MB 초과 파일은 세로로 긴 정보표 글씨가 보존되도록 가로 폭 중심으로만 압축
             if len(raw) > max_raw_bytes:
                 try:
                     from PIL import Image, ImageOps
@@ -464,7 +573,11 @@ def _prepare_image_parts(uploaded_files, max_count=3, max_raw_bytes=3_500_000):
             if len(raw) > 8_000_000:
                 warnings.append(f"`{uf.name}` 용량이 8MB를 초과해 건너뛰었습니다. 정보표 영역만 캡처해 올려 주세요.")
                 continue
+            if total_raw + len(raw) > max_total_bytes:
+                warnings.append(f"`{uf.name}`을 포함하면 전체 요청 용량이 너무 커져 제외했습니다. 정보표 위주로 압축해 올려 주세요.")
+                continue
 
+            total_raw += len(raw)
             parts.append({
                 "name": uf.name,
                 "mime_type": mime,
@@ -547,6 +660,66 @@ def _sanitize_memo_for_prompt(memo_str):
     return s[:400]
 
 
+def _format_gosi_output(parsed, eff_mode, p_name):
+    bundle_summary = _clean_text(parsed.get("bundle_summary", ""), 120)
+    raw_items = parsed.get("gosi_items")
+    cleaned_items = []
+
+    if isinstance(raw_items, list):
+        for idx, it in enumerate(raw_items[:5]):
+            if not isinstance(it, dict):
+                continue
+            label = _clean_text(it.get("label") or f"[구성 {idx + 1}]", 80)
+            fields_src = it.get("fields")
+            if not isinstance(fields_src, dict):
+                fields_src = {k: v for k, v in it.items() if k != "label"}
+            fields_clean = {}
+            for fk, fv in fields_src.items():
+                k_s = _clean_text(fk, 50)
+                v_s = _clean_text(fv, 700)
+                if k_s and v_s:
+                    fields_clean[k_s] = v_s
+            if fields_clean:
+                cleaned_items.append({"label": label, "fields": fields_clean})
+
+    # 하위 호환: AI가 단일 gosi 객체로 답한 경우
+    if not cleaned_items:
+        gosi_raw = parsed.get("gosi")
+        if isinstance(gosi_raw, dict) and gosi_raw:
+            fields_clean = {}
+            for gk, gv in gosi_raw.items():
+                k_s = _clean_text(gk, 50)
+                v_s = _clean_text(gv, 700)
+                if k_s and v_s:
+                    fields_clean[k_s] = v_s
+            if fields_clean:
+                lbl = f"[구성 1] {_clean_text(p_name, 50)}"
+                cleaned_items.append({"label": lbl, "fields": fields_clean})
+        elif isinstance(gosi_raw, str) and gosi_raw.strip():
+            cleaned_items.append({
+                "label": f"[구성 1] {_clean_text(p_name, 50)}",
+                "fields": {"추출 정보": gosi_raw.strip()[:2000]},
+            })
+
+    if not cleaned_items:
+        return bundle_summary, [], ""
+
+    blocks = []
+    if bundle_summary:
+        blocks.append(f"[세트 구성 요약] {bundle_summary}")
+
+    for idx, it in enumerate(cleaned_items):
+        lines = [f"• {k}: {v}" for k, v in it["fields"].items()]
+        if len(cleaned_items) >= 2 or eff_mode == "combo":
+            blocks.append(f"=== {it['label']} ===\n" + "\n".join(lines))
+        elif eff_mode == "double":
+            blocks.append(f"=== [동일 제품 2세트 구성] {it['label']} ===\n" + "\n".join(lines))
+        else:
+            blocks.append("\n".join(lines))
+
+    return bundle_summary, cleaned_items, "\n\n".join(blocks)
+
+
 def generate_copy_with_gemini(
     api_key,
     model_id,
@@ -555,9 +728,11 @@ def generate_copy_with_gemini(
     s_price,
     ship_cost,
     legal_risk_dict,
-    read_timeout=45,
+    read_timeout=50,
     image_parts=None,
+    bundle_mode="auto",
 ):
+    eff_mode = detect_bundle_mode(p_name, memo_str) if bundle_mode == "auto" else bundle_mode
     facts = _extract_facts(p_name, memo_str, ship_cost)
     safe_memo = _sanitize_memo_for_prompt(memo_str)
     banned_str = ", ".join(legal_risk_dict.keys()) if legal_risk_dict else ""
@@ -568,41 +743,77 @@ def generate_copy_with_gemini(
     shelf_str = facts["shelf_life"] or "미확인"
     cutoff_str = facts["cutoff"] or "미확인"
 
+    if bundle_mode == "combo":
+        bundle_instruction = (
+            "[세트 유형: 서로 다른 제품 조합 세트]\n"
+            "- 서로 다른 제품 2종(또는 3종)을 묶은 조합 세트다.\n"
+            "- 홍보 문구(`p_sub`, `feat*`, `comp*`, `q/a`, `naver_points`)는 구성품을 함께 쓰는 세트 활용 관점으로 작성해라.\n"
+            "- 절대 두 제품의 식품유형·품목보고번호·원재료·알레르기·영양정보·소비기한·업소명을 하나로 합치지 마라!\n"
+            "- `gosi_items` 배열에 `[구성 1] 제품A명`, `[구성 2] 제품B명` (3종이면 `[구성 3]`)처럼 **각 구성품 객체를 따로 분리**해서 넣어라.\n"
+            "- 상품명에 2개 제품이 적혀 있는데 첨부 사진에 한쪽 라벨만 있다면, 없는 쪽도 `[구성 2] 해당 제품명` 객체를 만들고 값은 \"확인 필요 (라벨 사진 미첨부)\"로 표시해라.\n"
+        )
+    elif bundle_mode == "double":
+        bundle_instruction = (
+            "[세트 유형: 동일 제품 2세트 구성]\n"
+            "- 같은 제품 2세트를 묶어 파는 구성이다.\n"
+            "- 무료증정 행사가 아닌 합산 2세트이므로 홍보 문구에 `1+1` 표현을 쓰지 말고 `2세트 구성` / `총 OO개 실속 세트`로 작성해라.\n"
+            "- 원재료·품목보고번호·100g당 영양정보는 단품과 동일하므로 `gosi_items` 배열에는 객체 1개만 넣고, `내용량 / 구성` 칸에 단품 × 2배 총 수량과 총 중량을 함께 적어라(예: `200g × 9입 × 2세트 = 총 18캔 / 3,600g`).\n"
+        )
+    elif bundle_mode == "single":
+        bundle_instruction = (
+            "[세트 유형: 단품 1종]\n"
+            "- `gosi_items` 배열에 단품 객체 1개만 넣어 작성해라.\n"
+        )
+    else:
+        bundle_instruction = (
+            "[세트 유형: 자동 판단]\n"
+            "- 상품명·메모·첨부 사진을 보고 단품 / 동일 제품 2세트 / 서로 다른 제품 조합 세트를 스스로 판단해라.\n"
+            "- 서로 다른 제품 2종 이상이면 `gosi_items`에 `[구성 1]`, `[구성 2]`로 반드시 분리해 넣어라.\n"
+            "- 동일 제품 2세트(`1+1`, `2세트`)라면 홍보 문구는 `2세트 구성`으로 쓰고, `gosi_items`는 1개만 두되 `내용량 / 구성`을 2배 총량으로 표기해라.\n"
+        )
+
     if image_parts:
         image_block = (
             f"\n[첨부 사진 안내]\n"
             f"- 상품·상세정보표 사진 {len(image_parts)}장이 첨부되어 있다.\n"
-            f"- 사진 속 텍스트·수치(제품명, 브랜드, 식품유형, 품목보고번호, 내용량/구성, 원재료명 및 함량, 영양정보, 알레르기 유발물질, 동일 제조시설 주의, 소비기한, 보관방법, 포장재질, 업소명 및 소재지, 반품·교환/고객센터, 주의·신고 안내 등)를 정확히 읽어 `gosi` 객체에 원문 그대로 정리해라.\n"
-            f"- 비식품(공산품)이라면 사진에서 확인되는 품명·모델명·KC인증번호·규격·재질·제조자·원산지·취급주의사항을 `gosi`에 넣어라.\n"
-            f"- 사진에서 흐리거나 보이지 않는 항목은 절대 추측하지 말고 \"확인 필요\"로 적어라.\n"
-            f"- 중요: 영양정보표에 적힌 '콜레스테롤' 같은 법정 사실 표기는 `gosi`에만 그대로 옮겨 적고, 홍보 문구(`p_sub`, `feat1~3`, `comp_*`, `q/a`, `promo_*`, `naver_points`)에는 효능·건강기능성 표현이나 금지어를 절대 쓰지 마라.\n"
+            f"- 각 사진 속 제품명, 브랜드, 식품유형, 품목보고번호, 내용량/구성, 원재료명 및 함량, 영양정보, 알레르기 유발물질, 동일 제조시설 주의, 소비기한, 보관방법, 포장재질, 업소명 및 소재지, 반품·교환/고객센터, 기타 주의·신고 안내를 정확히 읽어 `gosi_items` 각 구성품의 `fields`에 원문 그대로 정리해라.\n"
+            f"- 비식품(공산품)이라면 사진에서 확인되는 품명·모델명·KC인증번호·규격·재질·제조자·원산지·취급주의사항을 넣어라.\n"
+            f"- 사진에서 흐리거나 보이지 않는 항목은 추측하지 말고 \"확인 필요\"로 적어라.\n"
+            f"- 중요: 영양정보표에 적힌 '콜레스테롤' 같은 법정 사실 표기는 `gosi_items`에만 그대로 옮겨 적고, 홍보 문구 필드(`p_sub`, `feat*`, `comp_*`, `q/a`, `promo_*`, `naver_points`)에는 효능·건강기능성 표현이나 금지어를 쓰지 마라.\n"
         )
-        gosi_schema = """  "gosi": {
-    "제품명 / 브랜드": "사진에서 읽은 값 (없으면 확인 필요)",
-    "식품 유형 (또는 품목)": "사진에서 읽은 값",
-    "품목보고번호 (또는 인증번호)": "사진에서 읽은 값",
-    "내용량 / 구성": "사진에서 읽은 값",
-    "원재료명 및 함량 (또는 소재/재질)": "사진 원문 그대로",
-    "영양정보": "사진 원문 그대로 (비식품이면 생략 가능)",
-    "알레르기 유발물질": "사진 원문 그대로 (비식품이면 생략 가능)",
-    "동일 제조시설 주의": "있을 경우 원문 그대로",
-    "소비기한 (사진 기준)": "사진에 보일 경우 기재",
-    "보관방법": "사진 원문 그대로",
-    "포장재질": "있을 경우 기재",
-    "업소명 및 소재지 (또는 제조자/수입자)": "사진 원문 그대로",
-    "반품·교환 / 고객센터": "사진 원문 그대로",
-    "기타 주의·신고 안내": "캔 뚜껑 주의, 국번없이 1399 등"
-  },"""
+        gosi_schema = """  "bundle_summary": "예: 서로 다른 2종 조합 세트 / 동일 제품 2세트(총 18캔) / 단품",
+  "gosi_items": [
+    {
+      "label": "[구성 1] 실제 제품명",
+      "fields": {
+        "제품명 / 브랜드": "사진에서 읽은 값 (없으면 확인 필요)",
+        "식품 유형 (또는 품목)": "사진에서 읽은 값",
+        "품목보고번호 (또는 인증번호)": "사진에서 읽은 값",
+        "내용량 / 구성": "사진에서 읽은 값 (2세트면 ×2 총량 포함)",
+        "원재료명 및 함량 (또는 소재/재질)": "사진 원문 그대로",
+        "영양정보": "사진 원문 그대로 (비식품이면 생략 가능)",
+        "알레르기 유발물질": "사진 원문 그대로 (비식품이면 생략 가능)",
+        "동일 제조시설 주의": "있을 경우 원문 그대로",
+        "소비기한 (사진 기준)": "사진에 보일 경우 기재",
+        "보관방법": "사진 원문 그대로",
+        "포장재질": "있을 경우 기재",
+        "업소명 및 소재지 (또는 제조자/수입자)": "사진 원문 그대로",
+        "반품·교환 / 고객센터": "사진 원문 그대로",
+        "기타 주의·신고 안내": "캔 뚜껑 주의, 국번없이 1399 등"
+      }
+    }
+  ]"""
     else:
         image_block = ""
-        gosi_schema = '  "gosi": {},'
+        gosi_schema = """  "bundle_summary": "사진 미첨부 (시트 기준 초안)",
+  "gosi_items": []"""
 
     prompt = f"""
 너는 한국 스마트스토어 위탁판매 상품 카피 초안 보조자다.
-아래 상품 정보(및 첨부 사진이 있을 경우 사진 속 내용)로 카테고리를 스스로 판단하고,
+아래 상품 정보(및 첨부 사진이 있을 경우 사진 속 내용)로 카테고리와 세트 구성을 판단하고,
 ① 5종 인포그래픽 편집용 문구(③번 후기형 제외),
 ② 네이버 스마트에디터 ONE 상세페이지 참고 포인트,
-③ 상품정보제공고시 추출 내용(`gosi`)을 순수 JSON 객체로 작성해라.
+③ 상품정보제공고시 추출 내용(`gosi_items`)을 순수 JSON 객체로 작성해라.
 
 [상품 정보 (내부 원가·공급사 코드는 절대 언급하지 마)]
 - 상품명: {p_name}
@@ -614,7 +825,8 @@ def generate_copy_with_gemini(
 - 출고 마감(시트 추출): {cutoff_str}
 - 판매준수가(있을 경우 이하 할인 금지): {min_price_str}
 - 정제된 참고 메모: {safe_memo or "없음"}
-{image_block}
+
+{bundle_instruction}{image_block}
 [절대 준수 규칙]
 1. 시트와 사진 어디에도 없는 스펙(인증번호, HACCP, 유기농, 등급, 원재료 함량, 정확한 사이즈 등)은 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
 2. 아래 금지어는 홍보 필드(`p_sub`, `badge_text`, `feat*`, `spec*`, `comp*`, `q*`, `a*`, `promo_*`, `coupon_text`, `stock_limit`, `naver_points`)에 쓰지 마라: {banned_str}
@@ -665,7 +877,6 @@ def generate_copy_with_gemini(
     "확인 사항 2"
   ],
 {gosi_schema}
-  "dummy_end": ""
 }}
 """.strip()
 
@@ -731,7 +942,7 @@ def generate_copy_with_gemini(
         if not isinstance(parsed, dict):
             return None, [], "AI 응답 구조 오류", 0
 
-        base = build_rule_draft(p_name, memo_str, s_price, ship_cost)
+        base = build_rule_draft(p_name, memo_str, s_price, ship_cost, bundle_mode=bundle_mode)
         text_keys = [
             "category", "p_sub", "badge_text", "ship_info",
             "feat1", "feat2", "feat3", "spec_label1", "spec_val1", "spec_label2", "spec_val2",
@@ -751,35 +962,34 @@ def generate_copy_with_gemini(
         if isinstance(parsed.get("naver_points"), list) and parsed["naver_points"]:
             base["naver_points"] = [_clean_text(x, 180) for x in parsed["naver_points"][:6] if _clean_text(x)]
 
-        # 사진 기반 상품정보제공고시 정리 (사실 표기용이므로 홍보 금지어 검사 대상에서 분리)
-        gosi_raw = parsed.get("gosi")
-        gosi_clean = {}
-        if isinstance(gosi_raw, dict):
-            for gk, gv in gosi_raw.items():
-                k_str = _clean_text(gk, max_len=50)
-                v_str = _clean_text(gv, max_len=700)
-                if k_str and v_str:
-                    gosi_clean[k_str] = v_str
-        elif isinstance(gosi_raw, str) and gosi_raw.strip():
-            gosi_clean["추출 정보"] = gosi_raw.strip()[:2000]
-
-        base["gosi_dict"] = gosi_clean
-        base["gosi_text"] = "\n".join([f"• {k}: {v}" for k, v in gosi_clean.items()])
+        bundle_summary, gosi_items, gosi_text = _format_gosi_output(parsed, eff_mode, p_name)
+        if len(gosi_items) >= 2:
+            eff_mode = "combo"
+        base["bundle_mode"] = eff_mode
+        base["bundle_summary"] = bundle_summary
+        base["gosi_items"] = gosi_items
+        base["gosi_text"] = gosi_text
         base["img_count"] = len(image_parts or [])
 
-        rule_cautions = base["caution_notes"]
+        rule_cautions = list(base["caution_notes"])
         if isinstance(parsed.get("caution_notes"), list) and parsed["caution_notes"]:
             merged_cautions = [_clean_text(x, 180) for x in parsed["caution_notes"][:5] if _clean_text(x)]
             for c_rule in rule_cautions:
                 if c_rule not in merged_cautions:
                     merged_cautions.append(c_rule)
             base["caution_notes"] = merged_cautions
+        base["caution_notes"] = _append_bundle_cautions(base["caution_notes"], eff_mode)
 
         if image_parts:
             c1 = "사진 추출 값(품목보고번호·함량·원산지·영양정보)은 화질에 따라 오타가 있을 수 있으니 원본 상세표·실물 라벨과 한 번 더 대조하세요."
             if c1 not in base["caution_notes"]:
                 base["caution_notes"].insert(0, c1)
-            if any("소비기한" in k or "유통기한" in k for k in gosi_clean.keys()):
+            has_shelf_key = any(
+                "소비기한" in k or "유통기한" in k
+                for it in gosi_items
+                for k in it.get("fields", {}).keys()
+            )
+            if has_shelf_key:
                 c2 = "사진의 소비기한은 촬영분 기준이므로 실제 입고·출고 물량에 따라 달라질 수 있습니다."
                 if c2 not in base["caution_notes"]:
                     base["caution_notes"].insert(1, c2)
@@ -788,14 +998,16 @@ def generate_copy_with_gemini(
         base.update(REVIEW_PLACEHOLDERS)
         base["source"] = f"gemini:{model_id}"
 
-        # 생성 결과 금지어 재검수 (홍보 문구·참고 포인트 대상, gosi 사실 표기 제외)
+        # 생성 결과 금지어 재검수 (홍보 문구·참고 포인트 대상, gosi_items 사실 표기 제외)
         flagged = []
+        promo_keys = [k for k in text_keys if k != "category"]
+        all_joined = " ".join([str(base.get(k, "")) for k in promo_keys] + base.get("naver_points", []))
         if legal_risk_dict:
-            promo_keys = [k for k in text_keys if k != "category"]
-            all_joined = " ".join([str(base.get(k, "")) for k in promo_keys] + base.get("naver_points", []))
             for bw, (reason, alt) in legal_risk_dict.items():
                 if bw in all_joined:
                     flagged.append(f"`{bw}` ({reason} → `{alt}`)")
+        if eff_mode == "double" and "1+1" in all_joined:
+            flagged.append("`1+1` (무료증정 오인 소지 → `2세트 구성` / `총 OO개 실속 세트`)")
 
         return base, flagged, "", 200
     except requests.exceptions.ReadTimeout:
@@ -814,8 +1026,9 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
     flagged_map = st.session_state.setdefault("mk1_flagged", {})
     dead_models = st.session_state.setdefault("mk1_dead_models", set())
 
+    auto_bundle_mode = detect_bundle_mode(p_name, memo_str)
     if prod_sig not in drafts:
-        drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost)
+        drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost, bundle_mode=auto_bundle_mode)
         vers[prod_sig] = 0
 
     cur_draft = drafts[prod_sig]
@@ -842,36 +1055,67 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             else:
                 clean_m = raw_src.replace("gemini:", "")
                 img_n = int(cur_draft.get("img_count", 0))
-                img_tag = f" · 사진 {img_n}장 반영" if img_n > 0 else ""
-                src_label = f"✨ Gemini AI 초안 ({clean_m}{img_tag})"
+                g_cnt = len(cur_draft.get("gosi_items") or [])
+                tags = []
+                if img_n > 0:
+                    tags.append(f"사진 {img_n}장")
+                if g_cnt >= 2:
+                    tags.append(f"구성 {g_cnt}종 분리")
+                elif cur_draft.get("bundle_mode") == "double":
+                    tags.append("2세트")
+                extra_tag = f" · {' / '.join(tags)}" if tags else ""
+                src_label = f"✨ Gemini AI 초안 ({clean_m}{extra_tag})"
             st.markdown(f"**🤖 자동 문구 도우미** · 감지 카테고리: **`{cur_draft.get('category', '일반')}`** · 상태: `{src_label}`")
 
-        # 사진 업로더 (최대 3장)
+        selected_bundle_label = st.selectbox(
+            "🎁 세트·조합 상품 유형 (고시 분리 방식)",
+            BUNDLE_OPTIONS,
+            index=BUNDLE_CODE_TO_IDX.get(auto_bundle_mode, 0),
+            key=f"mk1_bmode_{sig_hash}",
+            help="서로 다른 제품 조합 세트(예: 올리브유+런천미트)는 각 제품 정보표 사진을 따로 올려 함께 실행하면 [구성 1]/[구성 2]로 분리 출력됩니다.",
+        )
+        selected_bundle_mode = BUNDLE_CODE_MAP[selected_bundle_label]
+        if selected_bundle_mode != "auto" and cur_draft.get("bundle_mode") and cur_draft.get("bundle_mode") != selected_bundle_mode:
+            st.caption("ℹ️ 세트 유형을 변경하셨습니다. 아래 생성 또는 초기화 버튼을 누르면 새 유형으로 반영됩니다.")
+
         uploaded_imgs = st.file_uploader(
-            "📸 [선택] 상품 · 상세정보표 사진 업로드 (최대 3장 · JPG/PNG/WebP)",
+            "📸 [선택] 상품 · 상세정보표 사진 업로드 (최대 4장 · JPG/PNG/WebP)",
             type=["jpg", "jpeg", "png", "webp"],
             accept_multiple_files=True,
             key=f"mk1_imgs_{sig_hash}",
-            help="대표 사진과 하단 정보표(원재료·영양성분·소비기한) 캡처본을 따로 올리시면 작은 글씨 인식 정확도가 올라갑니다.",
+            help="조합 세트는 A제품 정보표 사진 + B제품 정보표 사진을 함께 올리세요. 대표 사진과 정보표를 나눠 올리면 작은 글씨 인식 정확도가 올라갑니다.",
         )
         if uploaded_imgs:
-            preview_files = uploaded_imgs[:3]
+            preview_files = uploaded_imgs[:4]
             p_cols = st.columns(len(preview_files))
             for idx_p, pf in enumerate(preview_files):
                 with p_cols[idx_p]:
                     try:
-                        st.image(pf.getvalue(), caption=f"{pf.name[:18]}", width=120)
+                        st.image(pf.getvalue(), caption=f"{pf.name[:16]}", width=110)
                     except Exception:
                         st.caption(f"🖼️ {pf.name}")
-            if len(uploaded_imgs) > 3:
-                st.caption("⚠️ 4장 이상 선택하셨습니다. 앞쪽 3장만 함께 분석합니다.")
+            if len(uploaded_imgs) > 4:
+                st.caption("⚠️ 5장 이상 선택하셨습니다. 앞쪽 4장만 함께 분석합니다.")
         else:
-            st.caption("💡 사진 없이 눌러도 시트 정보로 초안을 생성하며, 상세표 사진을 올리면 원재료·영양성분·고시 항목까지 함께 추출합니다.")
+            if selected_bundle_mode == "combo":
+                st.caption("💡 조합 세트입니다! **제품 A 정보표 + 제품 B 정보표**를 같이 올리면 `[구성 1]` / `[구성 2]`로 분리해 추출합니다.")
+            elif selected_bundle_mode == "double":
+                st.caption("💡 동일 제품 2세트입니다! 단품 정보표 **1장**만 올려도 내용량·총 수량을 2배로 계산해 정리합니다.")
+            else:
+                st.caption("💡 사진 없이 눌러도 시트 정보로 초안을 생성하며, 상세표 사진을 올리면 원재료·영양성분·고시 항목까지 함께 추출합니다.")
 
         with top_r:
             btn_c1, btn_c2 = st.columns(2)
             with btn_c1:
-                ai_btn_label = f"✨ 사진({min(len(uploaded_imgs), 3)}장)+초안 생성" if uploaded_imgs else "✨ Gemini로 맞춤 초안 생성"
+                if uploaded_imgs:
+                    n_show = min(len(uploaded_imgs), 4)
+                    ai_btn_label = (
+                        f"✨ 사진({n_show}장)+조합 분리 생성"
+                        if selected_bundle_mode == "combo"
+                        else f"✨ 사진({n_show}장)+초안 생성"
+                    )
+                else:
+                    ai_btn_label = "✨ Gemini로 맞춤 초안 생성"
                 run_ai_click = st.button(
                     ai_btn_label,
                     type="primary",
@@ -888,13 +1132,28 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
         if flagged_map.get(prod_sig):
             st.error("🚨 **홍보 초안 내 주의·금지어 감지 (직접 수정 권장):** " + ", ".join(flagged_map[prod_sig]))
 
-        has_gosi = bool(cur_draft.get("gosi_text"))
+        gosi_items = cur_draft.get("gosi_items") or []
+        has_gosi = bool(cur_draft.get("gosi_text")) or bool(gosi_items)
         with st.expander("📋 추출된 상품정보제공고시 · 네이버 상세페이지 참고 포인트 (우측 상단 버튼으로 복사)", expanded=has_gosi):
             if has_gosi:
                 st.markdown("**📑 사진에서 추출한 상품정보제공고시 / 라벨 정보 (네이버 등록 시 참고)**")
-                st.code(cur_draft["gosi_text"], language=None)
+                if len(gosi_items) >= 2:
+                    tab_labels = ["전체 통합 복사"] + [
+                        f"{idx_g + 1}. {it.get('label', f'구성 {idx_g + 1}')[:16]}"
+                        for idx_g, it in enumerate(gosi_items)
+                    ]
+                    g_tabs = st.tabs(tab_labels)
+                    with g_tabs[0]:
+                        st.code(cur_draft.get("gosi_text", ""), language=None)
+                    for idx_g, it in enumerate(gosi_items):
+                        with g_tabs[idx_g + 1]:
+                            item_lines = "\n".join([f"• {k}: {v}" for k, v in it.get("fields", {}).items()])
+                            st.code(f"=== {it.get('label', f'구성 {idx_g + 1}')} ===\n{item_lines}", language=None)
+                else:
+                    st.code(cur_draft.get("gosi_text", ""), language=None)
                 st.caption("⚠️ 작은 글씨 오탈자·입고 로트별 소비기한 차이를 원본 상세표 및 실물 라벨과 한 번 더 대조하세요.")
                 st.markdown("---")
+
             st.markdown("**📝 네이버 스마트에디터 ONE 상세페이지 작성 참고 포인트**")
             naver_pts = cur_draft.get("naver_points", [])
             naver_txt = "\n".join([f"- {pt}" for pt in naver_pts])
@@ -919,27 +1178,27 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 prefer_lite = st.checkbox(
                     "⚡ 빠른 Lite 모델 우선 선택 (3.x 계열 우선)",
                     value=True,
-                    key="mk1_prefer_lite_v4",
+                    key="mk1_prefer_lite_v5",
                 )
             with cfg_r:
                 read_timeout = st.slider(
                     "⏱️ 모델당 최대 응답 대기시간 (초)",
                     min_value=15,
                     max_value=120,
-                    value=45,
+                    value=50,
                     step=5,
-                    key="mk1_read_timeout_v4",
+                    key="mk1_read_timeout_v5",
                 )
 
             model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
-            cached_models = st.session_state.get("mk1_gemini_models_v4", {})
+            cached_models = st.session_state.get("mk1_gemini_models_v5", {})
             raw_model_list = cached_models.get(model_key_hash, [])
 
             b_m1, b_m2 = st.columns(2)
             with b_m1:
-                fetch_clicked = bool(active_key) and st.button("🔍 모델 목록 자동 조회", key="btn_fetch_models_v4", use_container_width=True)
+                fetch_clicked = bool(active_key) and st.button("🔍 모델 목록 자동 조회", key="btn_fetch_models_v5", use_container_width=True)
             with b_m2:
-                ping_clicked = bool(active_key) and st.button("⚡ 빠른 연결 테스트(최대 4개)", key="btn_ping_models_v4", use_container_width=True)
+                ping_clicked = bool(active_key) and st.button("⚡ 빠른 연결 테스트(최대 4개)", key="btn_ping_models_v5", use_container_width=True)
 
             if fetch_clicked:
                 found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
@@ -947,7 +1206,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     st.warning(m_err)
                 else:
                     cached_models[model_key_hash] = found_models
-                    st.session_state["mk1_gemini_models_v4"] = cached_models
+                    st.session_state["mk1_gemini_models_v5"] = cached_models
                     raw_model_list = found_models
                     st.success(f"사용 가능한 후보 모델 {len(found_models)}개를 불러왔습니다.")
 
@@ -965,7 +1224,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                         st.warning(m_err or "조회된 모델이 없습니다.")
                     else:
                         cached_models[model_key_hash] = found_models
-                        st.session_state["mk1_gemini_models_v4"] = cached_models
+                        st.session_state["mk1_gemini_models_v5"] = cached_models
                         raw_model_list = found_models
                         alive_models = [m for m in raw_model_list if m not in dead_models]
                         model_list = sorted(list(dict.fromkeys(alive_models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
@@ -997,7 +1256,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             if dead_models:
                 st.caption("제외된 404/종료 모델: " + ", ".join(sorted(dead_models)))
 
-            sel_key = f"mk1_model_sel_v4_{int(prefer_lite)}"
+            sel_key = f"mk1_model_sel_v5_{int(prefer_lite)}"
             if model_list:
                 if sel_key in st.session_state and st.session_state[sel_key] not in model_list:
                     del st.session_state[sel_key]
@@ -1013,11 +1272,11 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     "사용할 Gemini 모델 ID (비워두면 3.x Lite 우선 자동 탐색)",
                     value=secret_model if secret_model not in dead_models else "",
                     placeholder="비워두면 3.x Lite/Flash 순 자동 탐색",
-                    key="mk1_model_txt_v4",
+                    key="mk1_model_txt_v5",
                 ).strip()
 
     if reset_rule_click:
-        drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost)
+        drafts[prod_sig] = build_rule_draft(p_name, memo_str, s_price, ship_cost, bundle_mode=selected_bundle_mode)
         vers[prod_sig] = vers.get(prod_sig, 0) + 1
         flagged_map.pop(prod_sig, None)
         st.session_state["mk1_flash"] = ("success", "시트 정보 기준 자동 초안으로 초기화했습니다.")
@@ -1028,7 +1287,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             st.session_state["mk1_flash"] = ("warning", "Gemini API 키가 없습니다. 위 설정창에 임시 입력하거나 Streamlit Secrets에 GEMINI_API_KEY를 등록하세요.")
             st.rerun()
 
-        image_parts, img_warnings = _prepare_image_parts(uploaded_imgs, max_count=3)
+        image_parts, img_warnings = _prepare_image_parts(uploaded_imgs, max_count=4)
         target_name = cur_draft.get("p_name", p_name) or p_name
         status_box = st.empty()
         with st.spinner("Gemini가 상품 정보와 사진을 분석해 초안을 작성 중입니다..."):
@@ -1039,7 +1298,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                     st.session_state["mk1_flash"] = ("error", auto_err or "모델을 자동 선택하지 못했습니다.")
                     st.rerun()
                 cached_models[model_key_hash] = auto_models
-                st.session_state["mk1_gemini_models_v4"] = cached_models
+                st.session_state["mk1_gemini_models_v5"] = cached_models
                 model_list = [m for m in auto_models if m not in dead_models]
 
             try_models = _pick_fallback_models(selected_model, model_list, dead_models, prefer_lite=prefer_lite, max_tries=5)
@@ -1069,6 +1328,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                         legal_risk_dict,
                         read_timeout=read_timeout,
                         image_parts=image_parts,
+                        bundle_mode=selected_bundle_mode,
                     )
                     if not err_msg:
                         used_model = cand_model
@@ -1101,7 +1361,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 "모든 후보 모델 호출에 실패했습니다.\n"
                 + details
                 + warn_suffix
-                + "\n\n💡 사진 용량이 크거나 서버 혼잡(503)이 겹치면 대기시간을 늘리거나 정보표 영역만 캡처해 다시 시도하세요.",
+                + "\n\n💡 사진이 많거나 서버 혼잡(503)이 겹치면 대기시간을 60~90초로 늘리거나 정보표 영역만 캡처해 다시 시도하세요.",
             )
         else:
             drafts[prod_sig] = ai_draft
@@ -1111,7 +1371,13 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             else:
                 flagged_map.pop(prod_sig, None)
             fallback_note = f" (혼잡·오류로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
-            photo_note = f" 사진 {len(image_parts)}장 분석 내용(고시·라벨)이 아래 복사용 박스에 정리되었습니다." if image_parts else ""
+            g_cnt = len(ai_draft.get("gosi_items") or [])
+            if image_parts and g_cnt >= 2:
+                photo_note = f" 사진 {len(image_parts)}장을 분석해 `[구성 1]`~`[구성 {g_cnt}]` 고시 정보를 아래 탭별로 분리했습니다."
+            elif image_parts:
+                photo_note = f" 사진 {len(image_parts)}장 분석 내용(고시·라벨)이 아래 복사용 박스에 정리되었습니다."
+            else:
+                photo_note = ""
             st.session_state["mk1_flash"] = (
                 "success",
                 f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 초안을 채웠습니다.{photo_note}{fallback_note}{warn_suffix}",
