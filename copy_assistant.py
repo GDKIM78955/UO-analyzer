@@ -348,23 +348,66 @@ def _get_secret(key_name, default=""):
         return default
 
 
-def _model_sort_key(model_id):
-    is_flash = 0 if "flash" in model_id.lower() else 1
-    is_lite = 1 if "lite" in model_id.lower() else 0
-    is_preview = 1 if ("preview" in model_id.lower() or "exp" in model_id.lower()) else 0
-    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", model_id.lower())
+def _model_sort_key(model_id, prefer_lite=True):
+    low = model_id.lower()
+    is_lite = 0 if "lite" in low else 1
+    is_flash = 0 if "flash" in low else 1
+    is_preview = 1 if ("preview" in low or "exp" in low or "latest" in low) else 0
+    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
     ver = float(m_ver.group(1)) if m_ver else 0.0
+    if prefer_lite:
+        return (is_lite, is_flash, is_preview, -ver, model_id)
     return (is_flash, is_preview, -ver, is_lite, model_id)
 
 
-def fetch_available_gemini_models(api_key):
+def _pick_diverse_models(selected_model, model_list, prefer_lite=True, max_tries=3):
+    pool = sorted(list(dict.fromkeys(model_list)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
+    lite_models = [m for m in pool if "lite" in m.lower()]
+    std_flash = [m for m in pool if "flash" in m.lower() and "lite" not in m.lower()]
+
+    ordered = []
+
+    def _add(m):
+        if m and m not in ordered:
+            ordered.append(m)
+
+    if selected_model:
+        _add(selected_model)
+    if prefer_lite and lite_models:
+        _add(lite_models[0])
+    elif std_flash:
+        _add(std_flash[0])
+
+    # Lite / 일반 Flash 계열이 둘 다 있으면 번갈아 시도
+    if lite_models:
+        _add(lite_models[0])
+    if std_flash:
+        _add(std_flash[0])
+
+    # 같은 세대 동시 혼잡을 피하도록 다른 메이저 세대 모델(예: 2.x vs 3.x) 1개 우선 포함
+    if ordered:
+        m_first = re.search(r"gemini-(\d+)", ordered[0].lower())
+        if m_first:
+            for m in pool:
+                mv = re.search(r"gemini-(\d+)", m.lower())
+                if mv and mv.group(1) != m_first.group(1):
+                    _add(m)
+                    break
+
+    for m in pool:
+        _add(m)
+
+    return ordered[:max_tries]
+
+
+def fetch_available_gemini_models(api_key, prefer_lite=True):
     if not api_key:
         return [], "API 키가 비어 있습니다."
     try:
         resp = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
             headers={"x-goog-api-key": api_key},
-            timeout=10,
+            timeout=(10, 15),
         )
         if resp.status_code != 200:
             return [], f"모델 목록 조회 실패 (HTTP {resp.status_code}): 키 권한이나 유효성을 확인하세요."
@@ -377,7 +420,7 @@ def fetch_available_gemini_models(api_key):
             low = name.lower()
             if "generateContent" in methods and "gemini" in low and not any(t in low for t in exclude_tokens):
                 models.append(name)
-        models = sorted(list(dict.fromkeys(models)), key=_model_sort_key)
+        models = sorted(list(dict.fromkeys(models)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
         if not models:
             return [], "generateContent를 지원하는 Gemini 모델을 찾지 못했습니다."
         return models, ""
@@ -398,7 +441,7 @@ def _sanitize_memo_for_prompt(memo_str):
     return s[:400]
 
 
-def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship_cost, legal_risk_dict):
+def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship_cost, legal_risk_dict, read_timeout=60):
     facts = _extract_facts(p_name, memo_str, ship_cost)
     safe_memo = _sanitize_memo_for_prompt(memo_str)
     banned_str = ", ".join(legal_risk_dict.keys()) if legal_risk_dict else ""
@@ -412,8 +455,8 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
     prompt = f"""
 너는 한국 스마트스토어 위탁판매 상품 카피 초안 보조자다.
 아래 상품 정보만으로 카테고리를 스스로 판단하고,
-① 5종 인포그래픽 편집용 문구(단, ③번 후기형은 허위 리뷰 생성 금지)와
-② 네이버 스마트에디터 ONE 상세페이지 직접 작성용 참고 포인트를 JSON 객체로 작성해라.
+① 5종 인포그래픽 편집용 문구(③번 후기형 제외)와
+② 네이버 스마트에디터 ONE 상세페이지 참고 포인트를 간결한 JSON 객체로 작성해라.
 
 [상품 정보 (내부 원가·공급사 코드는 절대 언급하지 마)]
 - 상품명: {p_name}
@@ -427,52 +470,52 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
 - 정제된 참고 메모: {safe_memo or "없음"}
 
 [절대 준수 규칙]
-1. 정보에 없는 스펙(인증번호, HACCP, 유기농, 엑스트라버진 등급, 원재료 함량, 정확한 사이즈 등)은 절대 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
+1. 정보에 없는 스펙(인증번호, HACCP, 유기농, 등급, 원재료 함량, 정확한 사이즈 등)은 지어내지 말고 "[도매처 상세 확인]"으로 남겨라.
 2. 아래 금지어는 어떤 필드에도 쓰지 마라: {banned_str}
 3. 일반식품이라면 효능·건강기능성·질병 예방 표현을 빼고 맛·향·요리 활용·보관 편의·선물 구성 위주로 작성해라.
-4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백하고 신뢰감 있는 한국어 쇼핑몰 톤으로 작성해라.
+4. "100%", "무조건", "최저가 보장" 같은 단정·과장 표현을 피하고 담백한 쇼핑몰 톤으로 모든 문장을 핵심만 간결하게 작성해라.
 5. 판매준수가가 있다면 준수가 미만 할인이나 과도한 쿠폰 문구를 쓰지 마라.
 6. ship_info는 반드시 다음 중 하나만 선택해라: {ship_opts_json}
 7. 반드시 아래 키를 모두 가진 순수 JSON 객체 하나만 반환해라 (마크다운 설명 금지):
 
 {{
-  "category": "판별한 카테고리명 (예: 일반식품 · 압착오일류)",
-  "p_sub": "한 줄 서브 카피 (40자 이내)",
-  "badge_text": "이모지 1개 + 상단 배지 (16자 이내)",
+  "category": "판별한 카테고리명",
+  "p_sub": "한 줄 서브 카피 (35자 이내)",
+  "badge_text": "이모지 1개 + 상단 배지 (14자 이내)",
   "ship_info": "무료배송 또는 당일발송 등",
-  "feat1": "핵심 포인트 1 (45자 이내)",
-  "feat2": "핵심 포인트 2 (45자 이내)",
-  "feat3": "핵심 포인트 3 (45자 이내)",
+  "feat1": "핵심 포인트 1 (40자 이내)",
+  "feat2": "핵심 포인트 2 (40자 이내)",
+  "feat3": "핵심 포인트 3 (40자 이내)",
   "spec_label1": "스펙 항목 1 (12자 이내)",
-  "spec_val1": "스펙 내용 1 (40자 이내)",
+  "spec_val1": "스펙 내용 1 (35자 이내)",
   "spec_label2": "스펙 항목 2 (12자 이내)",
-  "spec_val2": "스펙 내용 2 (40자 이내)",
-  "comp_criteria1": "비교 기준 1 (12자 이내)",
-  "comp_bad1": "타사 일반 단점 1 (30자 이내)",
-  "comp_good1": "이 상품 장점 1 (30자 이내)",
-  "comp_criteria2": "비교 기준 2 (12자 이내)",
-  "comp_bad2": "타사 일반 단점 2 (30자 이내)",
-  "comp_good2": "이 상품 장점 2 (30자 이내)",
-  "comp_criteria3": "비교 기준 3 (12자 이내)",
-  "comp_bad3": "타사 일반 단점 3 (30자 이내)",
-  "comp_good3": "이 상품 장점 3 (30자 이내)",
+  "spec_val2": "스펙 내용 2 (35자 이내)",
+  "comp_criteria1": "비교 기준 1 (10자 이내)",
+  "comp_bad1": "타사 일반 단점 1 (25자 이내)",
+  "comp_good1": "이 상품 장점 1 (25자 이내)",
+  "comp_criteria2": "비교 기준 2 (10자 이내)",
+  "comp_bad2": "타사 일반 단점 2 (25자 이내)",
+  "comp_good2": "이 상품 장점 2 (25자 이내)",
+  "comp_criteria3": "비교 기준 3 (10자 이내)",
+  "comp_bad3": "타사 일반 단점 3 (25자 이내)",
+  "comp_good3": "이 상품 장점 3 (25자 이내)",
   "q1_text": "질문 1",
-  "a1_text": "답변 1 (사실 범위 내)",
+  "a1_text": "답변 1 (간결하게)",
   "q2_text": "질문 2",
-  "a2_text": "답변 2",
+  "a2_text": "답변 2 (간결하게)",
   "q3_text": "질문 3",
-  "a3_text": "답변 3",
-  "promo_headline": "특가·구성 배너 타이틀 (25자 이내)",
-  "coupon_text": "추가 혜택/준수가 유의 안내 (45자 이내)",
-  "stock_limit": "재고/마감 참고 안내 (40자 이내)",
+  "a3_text": "답변 3 (간결하게)",
+  "promo_headline": "특가·구성 배너 타이틀 (22자 이내)",
+  "coupon_text": "추가 혜택/준수가 유의 안내 (40자 이내)",
+  "stock_limit": "재고/마감 참고 안내 (35자 이내)",
   "naver_points": [
-    "네이버 스마트에디터 ONE 상세페이지 작성 시 넣을 섹션/문구 포인트 1",
+    "네이버 스마트에디터 ONE 상세페이지 포인트 1",
     "포인트 2",
     "포인트 3",
     "포인트 4 (필수 표기사항 체크 등)"
   ],
   "caution_notes": [
-    "발행 전 도매처 상세에서 꼭 확인할 사항 1",
+    "도매처 상세에서 꼭 확인할 사항 1",
     "확인 사항 2"
   ]
 }}
@@ -490,7 +533,7 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
                     "responseMimeType": "application/json",
                 },
             },
-            timeout=25,
+            timeout=(10, int(read_timeout)),
         )
         if resp.status_code != 200:
             err_detail = ""
@@ -507,6 +550,7 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
         if not candidates:
             return None, [], "AI 응답이 비어 있습니다(안전 필터 차단 등). 규칙 기반 초안을 활용하세요."
 
+        finish_reason = candidates[0].get("finishReason", "")
         parts = candidates[0].get("content", {}).get("parts", [])
         raw_text = "".join([p.get("text", "") for p in parts]).strip()
         raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
@@ -516,6 +560,8 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
         except json.JSONDecodeError:
             m_obj = re.search(r"\{[\s\S]*\}", raw_text)
             if not m_obj:
+                if finish_reason == "MAX_TOKENS":
+                    return None, [], "AI 응답이 길이 제한(MAX_TOKENS)으로 중간에 잘렸습니다. Lite 모델이나 다른 모델로 다시 시도하세요."
                 return None, [], "AI가 JSON 형식으로 답하지 못했습니다. 다시 한 번 눌러 주세요."
             parsed = json.loads(m_obj.group(0))
 
@@ -561,6 +607,12 @@ def generate_copy_with_gemini(api_key, model_id, p_name, memo_str, s_price, ship
                     flagged.append(f"`{bw}` ({reason} → `{alt}`)")
 
         return base, flagged, ""
+    except requests.exceptions.ReadTimeout:
+        return None, [], f"응답 시간 초과 ({int(read_timeout)}초) — 서버가 혼잡하거나 모델 추론이 길어졌습니다."
+    except requests.exceptions.ConnectTimeout:
+        return None, [], "서버 연결 시간 초과 (10초) — 잠시 후 다시 시도하세요."
+    except requests.exceptions.ConnectionError as e:
+        return None, [], f"네트워크 연결 오류 (ConnectionError): {type(e).__name__}"
     except Exception as e:
         return None, [], f"Gemini 호출 오류: {type(e).__name__} ({e})"
 
@@ -627,29 +679,54 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                         help="Streamlit Cloud → Manage app → Settings → Secrets에 GEMINI_API_KEY = \"...\"로 넣으면 매번 입력하지 않아도 됩니다.",
                     )
 
-                model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
-                cached_models = st.session_state.get("mk1_gemini_models", {})
-                model_list = cached_models.get(model_key_hash, [])
+                prefer_lite = st.checkbox(
+                    "⚡ 빠른 Lite 모델 우선 선택 (시간 초과·503 회피 권장)",
+                    value=True,
+                    key="mk1_prefer_lite_v2",
+                )
+                read_timeout = st.slider(
+                    "⏱️ 모델당 최대 응답 대기시간 (초)",
+                    min_value=30,
+                    max_value=120,
+                    value=60,
+                    step=5,
+                    key="mk1_read_timeout_v2",
+                )
 
-                if active_key and st.button("🔍 사용 가능한 Gemini 모델 자동 조회", key="btn_fetch_models"):
-                    found_models, m_err = fetch_available_gemini_models(active_key)
+                model_key_hash = hashlib.md5(active_key.encode()).hexdigest()[:8] if active_key else ""
+                cached_models = st.session_state.get("mk1_gemini_models_v2", {})
+                raw_model_list = cached_models.get(model_key_hash, [])
+
+                if active_key and st.button("🔍 사용 가능한 Gemini 모델 자동 조회", key="btn_fetch_models_v2"):
+                    found_models, m_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
                     if m_err:
                         st.warning(m_err)
                     else:
                         cached_models[model_key_hash] = found_models
-                        st.session_state["mk1_gemini_models"] = cached_models
-                        model_list = found_models
+                        st.session_state["mk1_gemini_models_v2"] = cached_models
+                        raw_model_list = found_models
                         st.success(f"사용 가능한 모델 {len(found_models)}개를 불러왔습니다.")
+
+                model_list = (
+                    sorted(list(dict.fromkeys(raw_model_list)), key=lambda m: _model_sort_key(m, prefer_lite=prefer_lite))
+                    if raw_model_list
+                    else []
+                )
 
                 if model_list:
                     default_idx = model_list.index(secret_model) if secret_model in model_list else 0
-                    selected_model = st.selectbox("사용할 Gemini 모델", model_list, index=default_idx, key="mk1_model_sel")
+                    selected_model = st.selectbox(
+                        "사용할 Gemini 모델",
+                        model_list,
+                        index=default_idx,
+                        key=f"mk1_model_sel_v2_{int(prefer_lite)}",
+                    )
                 else:
                     selected_model = st.text_input(
                         "사용할 Gemini 모델 ID (비워두면 호출 시 자동 탐색)",
                         value=secret_model,
-                        placeholder="자동 탐색 (예: gemini-2.5-flash 등)",
-                        key="mk1_model_txt",
+                        placeholder="비워두면 Lite/다른 세대 순 자동 탐색",
+                        key="mk1_model_txt_v2",
                     ).strip()
 
             with cfg_c2:
@@ -675,44 +752,56 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
             st.session_state["mk1_flash"] = ("warning", "Gemini API 키가 없습니다. 위 설정창에 임시 입력하거나 Streamlit Secrets에 GEMINI_API_KEY를 등록하세요.")
             st.rerun()
         target_name = cur_draft.get("p_name", p_name) or p_name
+        status_box = st.empty()
         with st.spinner("Gemini가 카테고리를 분석하고 참고 문구 초안을 작성 중입니다..."):
             if not model_list:
-                auto_models, auto_err = fetch_available_gemini_models(active_key)
+                auto_models, auto_err = fetch_available_gemini_models(active_key, prefer_lite=prefer_lite)
                 if auto_err or not auto_models:
+                    status_box.empty()
                     st.session_state["mk1_flash"] = ("error", auto_err or "모델을 자동 선택하지 못했습니다.")
                     st.rerun()
                 cached_models[model_key_hash] = auto_models
-                st.session_state["mk1_gemini_models"] = cached_models
+                st.session_state["mk1_gemini_models_v2"] = cached_models
                 model_list = auto_models
 
-            # 선택한 모델을 1순위로 두고, 실패(503/500/504/429/시간초과) 시 다음 모델 최대 2개를 자동 시도
-            try_models = []
-            if selected_model:
-                try_models.append(selected_model)
-            for m_cand in model_list:
-                if m_cand not in try_models:
-                    try_models.append(m_cand)
-            try_models = try_models[:3]
+            try_models = _pick_diverse_models(selected_model, model_list, prefer_lite=prefer_lite, max_tries=3)
 
             ai_draft, flagged, err_msg, used_model = None, [], "", ""
+            tried_notes = []
             for idx_m, cand_model in enumerate(try_models):
+                status_box.info(
+                    f"⏳ [{idx_m + 1}/{len(try_models)}] `{cand_model}` 모델로 초안 생성 중... (최대 {read_timeout}초 대기)"
+                )
                 ai_draft, flagged, err_msg = generate_copy_with_gemini(
-                    active_key, cand_model, target_name, memo_str, s_price, ship_cost, legal_risk_dict
+                    active_key,
+                    cand_model,
+                    target_name,
+                    memo_str,
+                    s_price,
+                    ship_cost,
+                    legal_risk_dict,
+                    read_timeout=read_timeout,
                 )
                 if not err_msg:
                     used_model = cand_model
                     break
-                is_temp_err = any(tok in err_msg for tok in ["HTTP 503", "HTTP 500", "HTTP 504", "(429)", "Timeout", "ConnectionError"])
+                short_err = err_msg.split("—")[0].strip()[:60]
+                tried_notes.append(f"{cand_model}: {short_err}")
+                is_temp_err = any(
+                    tok in err_msg
+                    for tok in ["HTTP 503", "HTTP 500", "HTTP 504", "(429)", "시간 초과", "Timeout", "ReadTimeout", "ConnectionError", "통신 오류"]
+                )
                 if not is_temp_err:
                     break
-                if idx_m < len(try_models) - 1:
+                if "시간 초과" not in err_msg and "Timeout" not in err_msg and idx_m < len(try_models) - 1:
                     time.sleep(1)
+            status_box.empty()
 
         if err_msg:
-            tried_str = ", ".join(try_models)
+            tried_summary = " / ".join(tried_notes) if tried_notes else ", ".join(try_models)
             st.session_state["mk1_flash"] = (
                 "error",
-                f"{err_msg} (시도한 모델: {tried_str} — 잠시 후 다시 시도하거나 아래 기본 자동 초안을 먼저 수정해 쓰세요.)",
+                f"{err_msg} (시도 내역: {tried_summary} — 설정창에서 대기시간을 늘리거나 드롭다운에서 Lite·다른 세대 모델을 직접 선택해 보세요.)",
             )
         else:
             drafts[prod_sig] = ai_draft
@@ -721,7 +810,7 @@ def render_ai_copy_bar(prod_sig, p_name, memo_str, s_price, ship_cost, legal_ris
                 flagged_map[prod_sig] = flagged
             else:
                 flagged_map.pop(prod_sig, None)
-            fallback_note = f" (기존 모델 혼잡으로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
+            fallback_note = f" (지연·혼잡으로 `{used_model}`로 자동 전환)" if selected_model and used_model != selected_model else ""
             st.session_state["mk1_flash"] = (
                 "success",
                 f"✨ Gemini({used_model})가 [{ai_draft.get('category', '')}] 기준으로 5종 템플릿 초안을 채웠습니다.{fallback_note}",
