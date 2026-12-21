@@ -1671,7 +1671,7 @@ try:
             return s if s.startswith("http") else fallback
 
         with sub_mk1:
-            st.subheader("🎨 5종 블로그·카페 인포그래픽 스튜디오 (클립보드 복사 & PNG 사진 저장)")
+            st.subheader("🎨 5종 블로그·카페 인포그래픽 스튜디오 (자동 초안 · Gemini 연동 · 복사/PNG 저장)")
             top_sel1, top_sel2 = st.columns([1.2, 1.2])
             with top_sel1:
                 selected_prod_str = st.selectbox("1️⃣ 시트에 등록된 상품을 불러오거나 직접 작성하세요", product_list, key="info_prod_sel")
@@ -1696,78 +1696,50 @@ try:
             default_p_name = str(row.get("상품명", "캠핑용 초경량 감성 우드 롤테이블")) if row is not None else "캠핑용 초경량 감성 우드 롤테이블"
             default_s_url = safe_url_val(row.get("스마트스토어링크")) if row is not None else "https://smartstore.naver.com/"
             default_s_price = int(row.get("판매가_num", 28900)) if row is not None else 28900
+            default_ship_cost = int(row.get("배송비_num", 3000)) if row is not None else 3000
+            default_memo = str(row.get("메모_str", "")) if row is not None else ""
+            prod_sig = f"{sel_idx}_{default_p_name}" if row is not None else "manual_default"
+
+            from copy_assistant import render_ai_copy_bar, render_edit_fields
 
             st.markdown("---")
+            active_draft, draft_ver = render_ai_copy_bar(
+                prod_sig,
+                default_p_name,
+                default_memo,
+                default_s_price,
+                default_ship_cost,
+                LEGAL_RISK_DICT,
+            )
+
             edit_col, preview_col = st.columns([1.05, 1.25], gap="large")
-
             with edit_col:
-                st.markdown("#### ✏️ 공통 기본 정보 & 컬러 테마 설정")
-                p_name = st.text_input("📦 상품 메인 제목", value=default_p_name)
-                p_sub = st.text_input("💬 한 줄 서브 카피", value="설치 1분 완성! 감성과 실용성을 모두 잡은 필수 아이템")
+                f = render_edit_fields(prod_sig, active_draft, draft_ver, template_type, default_s_price, default_s_url)
 
-                cp1, cp2, cp3 = st.columns(3)
-                with cp1:
-                    orig_price = st.number_input("정상가 (할인 전)", value=int(default_s_price * 1.35 // 100 * 100), step=1000)
-                with cp2:
-                    s_price = st.number_input("스마트스토어 판매가", value=default_s_price, step=500)
-                with cp3:
-                    ship_info = st.selectbox("🚚 혜택 강조 태그", ["무료배송", "오늘출발", "당일발송", "특가할인", "사은품증정"])
-
-                disc_rate = int((1 - (s_price / orig_price)) * 100) if orig_price > s_price and orig_price > 0 else 0
-
-                cs1, cs2 = st.columns(2)
-                with cs1:
-                    badge_text = st.text_input("🏅 상단 강조 뱃지", value="🔥 스마트스토어 MD 강력추천")
-                    rating_stars = st.select_slider("⭐ 별점 표시", options=["⭐⭐⭐", "⭐⭐⭐⭐", "⭐⭐⭐⭐⭐"], value="⭐⭐⭐⭐⭐")
-                with cs2:
-                    theme_choice = st.selectbox(
-                        "🎨 카드 컬러 테마",
-                        ["네이버 그린 (#03c75a)", "다크 네이비 (#1e3a8a)", "코랄 레드 (#e11d48)", "모던 블랙 (#18181b)", "퍼플 라벤더 (#6d28d9)"],
-                    )
-                    s_url = st.text_input("🏪 스마트스토어 구매 링크", value=default_s_url)
-
-                img_url = st.text_input("🖼️ 상품 이미지 URL (선택사항)", value="", placeholder="https://...")
-
-                st.markdown("#### 📝 선택한 템플릿 전용 상세 문구 편집")
-                if "①" in template_type:
-                    feat1 = st.text_input("✔️ 핵심 포인트 1", value="초경량 프리미엄 소재로 흔들림 없는 튼튼한 내구성")
-                    feat2 = st.text_input("✔️ 핵심 포인트 2", value="전용 수납 파우치 기본 증정으로 언제 어디서나 간편 휴대")
-                    feat3 = st.text_input("✔️ 핵심 포인트 3", value="실내 인테리어 및 선물용으로도 손색없는 감성 디자인")
-                    sp1, sp2 = st.columns(2)
-                    with sp1:
-                        spec_label1 = st.text_input("스펙 항목 1", value="소재 / 규격")
-                        spec_val1 = st.text_input("스펙 내용 1", value="프리미엄 친환경 소재 / 표준 사이즈")
-                    with sp2:
-                        spec_label2 = st.text_input("스펙 항목 2", value="발송 / AS 안내")
-                        spec_val2 = st.text_input("스펙 내용 2", value="국내 당일발송 / 초기불량 100% 무상교환")
-                elif "②" in template_type:
-                    comp_criteria1 = st.text_input("비교 기준 1", value="핵심 소재 & 내구성")
-                    comp_bad1 = st.text_input("타사 일반 제품 1", value="저가형 얇은 소재로 쉽게 변형됨")
-                    comp_good1 = st.text_input("우리 스토어 상품 1", value="고밀도 프리미엄 소재로 반영구적 사용")
-                    comp_criteria2 = st.text_input("비교 기준 2", value="구성품 & 패키지")
-                    comp_bad2 = st.text_input("타사 일반 제품 2", value="본품만 단품 발송 (케이스 별도 구매)")
-                    comp_good2 = st.text_input("우리 스토어 상품 2", value="전용 고급 파우치 + 풀세트 기본 증정")
-                    comp_criteria3 = st.text_input("비교 기준 3", value="배송 & 사후 관리")
-                    comp_bad3 = st.text_input("타사 일반 제품 3", value="해외직구 2주 소요 / 교환·환불 어려움")
-                    comp_good3 = st.text_input("우리 스토어 상품 3", value="국내 검수 후 당일발송 / 100% 책임 AS")
-                elif "③" in template_type:
-                    rev1_user = st.text_input("리뷰어 1 정보", value="네이버페이 실구매자 (kim***님) | 재구매")
-                    rev1_text = st.text_input("베스트 후기 1", value="비슷한 제품 여러 개 써봤는데 마감 퀄리티가 확실히 다릅니다! 배송도 하루 만에 왔어요.")
-                    rev2_user = st.text_input("리뷰어 2 정보", value="스마트스토어 한달사용기 (lee***님)")
-                    rev2_text = st.text_input("베스트 후기 2", value="가성비 최고예요. 지인 선물용으로 샀다가 너무 마음에 들어서 제 것도 하나 더 주문했습니다!")
-                    rev3_user = st.text_input("리뷰어 3 정보", value="네이버페이 실구매자 (par***님)")
-                    rev3_text = st.text_input("베스트 후기 3", value="포장도 꼼꼼하고 사진보다 실물이 훨씬 예쁩니다. 고민하시는 분들 무조건 추천해요!")
-                elif "④" in template_type:
-                    q1_text = st.text_input("질문 Q1", value="오늘 주문하면 언제 발송되나요?")
-                    a1_text = st.text_input("답변 A1", value="평일 오후 2시 이전 주문 건은 당일 출고되어 보통 다음 날 바로 받아보실 수 있습니다.")
-                    q2_text = st.text_input("질문 Q2", value="초보자도 쉽게 사용할 수 있나요?")
-                    a2_text = st.text_input("답변 A2", value="네! 별도의 복잡한 조립 없이 개봉 후 1분 만에 누구나 간편하게 사용하실 수 있습니다.")
-                    q3_text = st.text_input("질문 Q3", value="불량이거나 마음에 안 들면 교환/환불 되나요?")
-                    a3_text = st.text_input("답변 A3", value="수령 후 7일 이내 단순 변심은 물론, 초기 불량 시 판매자가 배송비를 100% 부담하여 즉시 교환해 드립니다.")
-                elif "⑤" in template_type:
-                    promo_headline = st.text_input("🔥 특가 메인 타이틀", value="⚡ 블로그·카페 이웃 전용 시크릿 타임특가!")
-                    coupon_text = st.text_input("🎟️ 추가 혜택 문구", value="스토어 알림받기 설정 시 추가 할인 쿠폰 즉시 발급 + 무료배송")
-                    stock_limit = st.text_input("⏳ 잔여 수량 / 마감 안내", value="준비된 이벤트 수량 50개 소진 시 예고 없이 정상가로 인상됩니다.")
+            p_name = f["p_name"]
+            p_sub = f["p_sub"]
+            orig_price = f["orig_price"]
+            s_price = f["s_price"]
+            ship_info = f["ship_info"]
+            disc_rate = f["disc_rate"]
+            badge_text = f["badge_text"]
+            rating_stars = f["rating_stars"]
+            theme_choice = f["theme_choice"]
+            s_url = f["s_url"]
+            img_url = f["img_url"]
+            feat1, feat2, feat3 = f["feat1"], f["feat2"], f["feat3"]
+            spec_label1, spec_val1 = f["spec_label1"], f["spec_val1"]
+            spec_label2, spec_val2 = f["spec_label2"], f["spec_val2"]
+            comp_criteria1, comp_bad1, comp_good1 = f["comp_criteria1"], f["comp_bad1"], f["comp_good1"]
+            comp_criteria2, comp_bad2, comp_good2 = f["comp_criteria2"], f["comp_bad2"], f["comp_good2"]
+            comp_criteria3, comp_bad3, comp_good3 = f["comp_criteria3"], f["comp_bad3"], f["comp_good3"]
+            rev1_user, rev1_text = f["rev1_user"], f["rev1_text"]
+            rev2_user, rev2_text = f["rev2_user"], f["rev2_text"]
+            rev3_user, rev3_text = f["rev3_user"], f["rev3_text"]
+            q1_text, a1_text = f["q1_text"], f["a1_text"]
+            q2_text, a2_text = f["q2_text"], f["a2_text"]
+            q3_text, a3_text = f["q3_text"], f["a3_text"]
+            promo_headline, coupon_text, stock_limit = f["promo_headline"], f["coupon_text"], f["stock_limit"]
 
             theme_map = {
                 "네이버 그린 (#03c75a)": ("#03c75a", "#e8f8f0"),
