@@ -2664,7 +2664,7 @@ try:
                 else:
                     th_top_left, th_top_right, th_bottom_bar = "", "", ""
                     th_color = "#03c75a"
-                    th_border_px = 4
+                    th_border_px = 0
 
             th_bottom_js = _js_tpl_esc(th_bottom_bar)
             th_left_js = _js_tpl_esc(th_top_left)
